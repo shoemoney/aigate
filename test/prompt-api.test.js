@@ -75,7 +75,7 @@ function fakeMain() {
     const known = cfg.features || ['shell_tool', 'unified_exec', 'plugins', 'apps', 'daemon_auto_start', 'goals', 'agent_message_board'];
     if (argv.includes('--disable') && cfg.badFeatureCheck) { console.log('unparseable'); process.exit(cfg.badFeatureCheck === 'exit' ? 1 : 0); }
     const off = argv.flatMap((a, i) => (a === '--disable' ? [argv[i + 1]] : []));
-    const sticky = cfg.sticky || ['unified_exec'];
+    const sticky = cfg.sticky || [];
     for (const k of known) console.log(k.padEnd(40) + 'stable'.padEnd(18) + String(k === 'agent_message_board' ? false : !(off.includes(k) && !sticky.includes(k))));
     process.exit(0);
   }
@@ -785,6 +785,10 @@ t('codex: only features this binary knows are disabled (an unknown name is a har
   const m = await (await fetch(base + '/api/models', { headers: H })).json();
   assert.deepEqual(m.codex_surface.disable, ['shell_tool', 'unified_exec', 'apps']);
   assert.deepEqual(m.codex_surface.still_on, ['unified_exec']);
+  assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 503);
+  assert.equal(recsOf('codex').length, 0);
+  cfgOf('codex', { features: ['shell_tool', 'unified_exec', 'apps', 'goals', 'agent_message_board'], sticky: [] });
+  await codexSurface(process.env, { force: true });
   assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 200);
   const a = recsOf('codex')[0].argv;
   const dis = a.flatMap((x, i) => (x === '--disable' ? [a[i + 1]] : []));

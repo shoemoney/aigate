@@ -257,6 +257,7 @@ export async function runPrompt(job, hooks = {}) {
   const secrets = [job.token, ...authSecrets(job.auth)];
   const redact = redactor(secrets);
   const surf = job.engine === 'codex' ? await codexSurface(e) : null;
+  if (surf && (surf.still_on.length || !surf.disable.includes('shell_tool'))) throw new PromptError(503, 'cannot disable all execution features');
   const dir = mkdtempSync(join(promptParent(e), 'r-'));
   markOwner(dir);
   let keep = false;
