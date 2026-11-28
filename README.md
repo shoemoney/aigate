@@ -623,7 +623,8 @@ Same posture on the OpenAI wire: point the client at `http://<aigate>/v1` with t
 | `AIGATE_PROMPT_API` | `0` | set `1` to enable `POST /api/prompt` and `GET /api/models` (needs the official `claude`/`codex` binaries; the Docker image installs both) |
 | `AIGATE_PROMPT_CONCURRENCY` | `2` | prompt runs in flight at once; more get `429` with `Retry-After`, no queue |
 | `AIGATE_CLAUDE_BIN` · `AIGATE_CODEX_BIN` | `claude` · `codex` | binaries the prompt API spawns |
-| `AIGATE_PROMPT_TMPDIR` | OS temp dir | root under which the server makes its private `0700` `aigate-prompt-<uid>/` parent and one `0700` dir per run; must be writable (leftovers from a crash are swept at boot) |
+| `AIGATE_PROMPT_TMPDIR` | database directory | root under which the server makes its private `0700` `aigate-prompt-<uid>/` parent and one `0700` dir per run; must be persistent and writable (failed recovery is retained for retry at every boot, even when the API is disabled) |
+| `AIGATE_PROMPT_SANDBOX_BIN` | `bwrap` | trusted Bubblewrap executable; Codex requires Linux namespaces and sees only system runtimes, certificates, DNS config, and its run directory. No unisolated fallback. Install CLIs under `/usr` (including `/usr/local`) |
 | `AIGATE_PROMPT_KILL_GRACE_MS` | `5000` | SIGTERM → SIGKILL grace when a run times out or its client disconnects |
 | `AIGATE_VERSION` | *(empty = package.json)* | override served version string (`/health` + `/api/capabilities`); fleet tar-path deploy stamps the sha. |
 
@@ -724,3 +725,5 @@ This project is dedicated to **[Theo Browne](https://t3.gg)**. His enthusiasm fo
 [Interface](#screenshots) · [Installation](#quick-start) · [API](#api-reference) · [Configuration](#configuration)
 
 </div>
+
+Prompt requests are separate operations, with no idempotency or retry guarantee. Do not automatically retry a disconnected request: Codex continues to completion so its rotated login can be stored. The prompt API logs operation metadata only, never prompt bodies or answers. Codex isolation shares the host network for provider connections; it does not provide an outbound network allowlist. Docker hosts must permit Bubblewrap user and PID namespaces; otherwise Codex requests fail closed. When increasing the token refresh timeout, increase Compose `stop_grace_period` to cover it plus cleanup.

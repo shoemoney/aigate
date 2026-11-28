@@ -8,12 +8,12 @@ RUN npm ci --omit=dev
 # docker-compose.yml does not set read_only; if you add it, mount a tmpfs on /tmp (owned by uid 1000).
 # codex is a native binary that trusts the SYSTEM certificate store; node:slim ships none, so without this
 # every codex request fails with "error sending request" (node and claude bundle their own roots).
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates bubblewrap && rm -rf /var/lib/apt/lists/*
 RUN npm install -g --no-audit --no-fund @anthropic-ai/claude-code@2.1.325 @openai/codex@0.169.0 && npm cache clean --force
 COPY src ./src
 COPY public ./public
 COPY scripts ./scripts
-ENV HOST=0.0.0.0 PORT=20200 AIGATE_DB=/app/data/aigate.db AIGATE_PROMPT_TMPDIR=/tmp DISABLE_AUTOUPDATER=1
+ENV HOST=0.0.0.0 PORT=20200 AIGATE_DB=/app/data/aigate.db AIGATE_PROMPT_TMPDIR=/app/data DISABLE_AUTOUPDATER=1
 # run as the built-in non-root `node` user (uid 1000): an RCE/dep-compromise then
 # can't rewrite the mounted vault as root. NOTE for deploy: the HOST bind-mount dir
 # (prod: /mnt/tank/apps/aigate/data) must be writable by uid 1000 — run once:

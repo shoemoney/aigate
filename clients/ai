@@ -266,7 +266,7 @@ skip=(); [ "$has_skip" = 0 ] && [ -z "${AI_SAFE:-}" ] && skip=(--dangerously-ski
 if [ -z "${AI_NO_CODE_MODE:-}" ]; then
   cm=1
   for a in ${rest[@]+"${rest[@]}"}; do case "$a" in -p|--print) cm=0; break;; esac; done
-  [ "$cm" = 1 ] && export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="${CLAUDE_CODE_EXPERIMENTAL_CODE_MODE:-1}"
+  [ "$cm" = 1 ] && export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="${CLAUDE_CODE_EXPERIMENTAL_CODE_MODE-1}"
 fi
 
 if [ -x "$AG/aigate-run.sh" ] && [ -n "${AIGATE_URL:-}" ]; then

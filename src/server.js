@@ -329,7 +329,7 @@ const q = {
   codexKeep: db.prepare(`SELECT account,token_enc,token_exp,reauth_needed,disabled,refresh_unknown FROM accounts WHERE kind='codex' AND ext_id=?`),
   setRefreshUnknown: db.prepare(`UPDATE accounts SET refresh_unknown=? WHERE account=?`),
   // refresh persisted in ONE statement: tokens + exp together, or neither
-  updCodexAuth: db.prepare(`UPDATE accounts SET token_enc=?, token_exp=?, plan=COALESCE(?,plan) WHERE account=?`),
+  updCodexAuth: db.prepare(`UPDATE accounts SET token_enc=?, token_exp=?, plan=COALESCE(?,plan), refresh_unknown=0 WHERE account=?`),
   // sync from a client's own login: same write, but a fresh credential also clears reauth
   syncCodexAuth: db.prepare(`UPDATE accounts SET token_enc=?, token_exp=?, plan=COALESCE(?,plan), reauth_needed=0, refresh_unknown=0 WHERE account=?`),
   // EXPLICIT writes for all four window fields (no COALESCE): a window that vanished (Pro has
@@ -714,12 +714,18 @@ function rawJsonBody(req, maxBytes = PROXY_BODY_MAX) {
 async function pickAccount(kind, { excl = new Set(), dry = false, host = '', ip = '', act = 'select' } = {}) {
   let picked = null, tok = null, auth = null;
   for (const r of q.pickRanked.all(kind, CUTOFF)) {
-    if (excl.has(r.account)) continue;
+    if (excl.has(r.account) || (kind === 'codex' && codexBusy.has(r.account))) continue;
     if (dry) { picked = r; break; }   // no credential leaves, so nothing to decrypt or refresh
     const row = q.getToken.get(r.account);
     if (!row || !row.token_enc) continue;   // TOCTOU: deleted between rank and read
     if (kind === 'codex') {
-      const f = await codexFresh(r.account);
+      const reserve = act === 'prompt-select';
+      if (reserve) codexBusy.add(r.account);
+      let f;
+      try { f = await codexFresh(r.account, { promptOwner: reserve }); }
+      catch (e) { if (reserve) codexBusy.delete(r.account); throw e; }
+      if (f.error && reserve) codexBusy.delete(r.account);
+      if (!reserve && codexBusy.has(r.account)) continue;
       if (f.decryptFail) { q.parkAccount.run('+60 minutes', r.account); logAccess(r.account, host, ip, act, 'decrypt-fail — parked 60m'); continue; }
       if (f.error) { logAccess(r.account, host, ip, act, 'codex-refresh-fail'); continue; }
       auth = f.auth; picked = r; break;
@@ -745,17 +751,18 @@ function noneAvailable(kind, { dry, host, ip, act, via = 'select' }) {
 // Store a Codex auth.json that a client (or a prompt-API run) ended up with back in the vault.
 // Applied only if its refresh_token differs AND last_refresh is newer than the stored copy.
 // Returns { error, code } or { applied, reason, account }.
-function applyCodexSync(raw, ip) {
+function applyCodexSync(raw, ip, { promptOwner = false } = {}) {
   const n = normalizeCodexAuth(raw);
   if (n.error) return { code: 400, error: n.error };
   if (!Number.isFinite(Date.parse(raw.last_refresh))) return { code: 400, error: 'auth_json needs last_refresh' };
   const row = q.codexByExt.get(n.account_id);
   if (!row) return { code: 404, error: 'no codex account for that account_id' };
+  if (!promptOwner && codexBusy.has(row.account)) return { code: 409, error: 'account is in use by a prompt run' };
   const reply = (applied, reason) => { logAccess(row.account, '', ip, 'codex-sync', applied ? 'applied' : reason); return { applied, reason, account: row.account }; };
   let cur; try { cur = JSON.parse(decrypt(row.token_enc)); } catch { cur = null; }   // unreadable stored copy: anything valid replaces it
   if (cur && cur.tokens) {
     if (cur.tokens.refresh_token === n.auth.tokens.refresh_token) return reply(false, 'same refresh_token');
-    if (!(Date.parse(n.auth.last_refresh) > Date.parse(cur.last_refresh))) return reply(false, 'not newer than stored last_refresh');
+    if (!(Date.parse(n.auth.last_refresh) > Date.parse(cur.last_refresh))) return reply(false, Date.parse(n.auth.last_refresh) === Date.parse(cur.last_refresh) ? 'same last_refresh' : 'not newer than stored last_refresh');
   }
   // a refresh in flight will persist its own rotation — applying under it would be clobbered or clobber it
   if (codexInflight.has(row.account)) return reply(false, 'refresh in flight');
@@ -797,7 +804,7 @@ function promptReply(res, code, obj, headers = {}) {
   res.writeHead(code, { 'content-type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
   res.end(JSON.stringify(obj));
 }
-// spend-attribution lease on the run's throwaway CODEX_HOME (same record aigate-codex.sh posts); '' closes it
+// Each run has a unique CODEX_HOME, so retain its attribution without a close marker.
 function promptLease(scope, account) {
   const v = validateSessions({ source: 'codex', host: shortHost(hostname()) || 'aigate', session_id: null, scope, account, kind: 'codex', via: 'prompt-api', ts: new Date().toISOString() }, Date.now());
   if (v.ok) upsertSessions(db, v.sessions);
@@ -808,13 +815,13 @@ function promptLease(scope, account) {
 async function storeRotated(a, ip, accountHint, { dropStale = false } = {}) {
   let r;
   try {
-    r = applyCodexSync(a, ip);
+    r = applyCodexSync(a, ip, { promptOwner: true });
     if (!r.error && r.reason === 'refresh in flight') {
       const inflight = codexInflight.get(r.account);
       if (inflight) await inflight.catch(() => {});
-      r = applyCodexSync(a, ip);
+      r = applyCodexSync(a, ip, { promptOwner: true });
     }
-  } catch (e) { r = { error: 'sync threw: ' + String((e && e.message) || e) }; }
+  } catch (e) { r = { error: 'sync storage failed' }; }
   if (r.applied || r.reason === 'same refresh_token') return { ok: true };
   // boot only: a leftover the vault already supersedes is no lost rotation, so it must not halt a healthy account
   if (dropStale && r.reason === 'not newer than stored last_refresh') { console.log(`[prompt] boot sweep: leftover login for ${r.account} is not newer than the vault copy — discarded`); return { ok: true }; }
@@ -826,7 +833,7 @@ function promptRotationFailed(account, why) {
   if (account) markRefreshUnknown(account, why);
   else console.error('[prompt] rotated login could not be stored and its account is unknown —', why);
 }
-// leftovers from a crash or an unstorable rotation: offered to the vault, then deleted (boot only)
+// Leftovers are removed only once stored or superseded (boot only).
 const promptStats = () => ({ active: promptActive, busy: [...codexBusy] });
 const promptBootSweep = () => sweepLeftovers({ offer: (a, hint) => storeRotated(a, 'boot', hint, { dropStale: true }), rotationFailed: promptRotationFailed });
 // log which requested-off codex features are still effectively on (the parser fail-closed + read-only sandbox are the control)
@@ -848,6 +855,7 @@ async function handlePrompt(req, res, p) {
   }
   if (shuttingDown) return promptReply(res, 503, { ok: false, error: 'shutting down' }, { 'retry-after': '10' });   // shutdown() only waits for runs it already knows about
   const b = await body(req);
+  if (shuttingDown) return promptReply(res, 503, { ok: false, error: 'shutting down' }, { 'retry-after': '10' });
   if (b.__oversized) { res.writeHead(413, { 'content-type': 'application/json', 'Cache-Control': 'no-store', connection: 'close' }); return res.end(JSON.stringify({ ok: false, error: 'body too large' })); }
   const bad = (error, extra = {}) => promptReply(res, 400, { ok: false, error, ...extra });
   for (const k of Object.keys(b)) if (!PROMPT_KEYS.has(k)) return bad(`unknown field "${k}" — callers pick a role, never a model`);
@@ -879,6 +887,7 @@ async function handlePrompt(req, res, p) {
       return promptReply(res, 503, { ok: false, ...noneAvailable(spec.engine, { dry: false, host: '', ip, act: 'prompt-select', via: 'prompt' }) });
     }
     account = picked.account;
+    owned = spec.engine === 'codex';
     let auth = picked_auth;
     if (spec.engine === 'codex') {
       // the token must outlive the run plus aigate's own refresh window: neither the codex binary nor aigate may
@@ -886,12 +895,10 @@ async function handlePrompt(req, res, p) {
       const need = CODEX.refreshAheadS() + timeoutS + KILL_GRACE_S;
       const cur = q.getAcct.get(account);
       if (cur && cur.token_exp != null && cur.token_exp - nowS() < need) {
-        const rr = await refreshCodex(account, { staleAccess: auth.tokens.access_token });
+        const rr = await refreshCodex(account, { staleAccess: auth.tokens.access_token, promptOwner: true });
         if (!rr.ok) return promptReply(res, 503, { ok: false, error: 'codex login too close to expiry for this run and the refresh failed' });
         auth = rr.auth;
       }
-      if (codexBusy.has(account)) return promptReply(res, 429, { ok: false, error: 'codex account busy' }, { 'retry-after': '10' });
-      codexBusy.add(account); owned = true;   // synchronous with the check above: no await in between
       // a refresh that began after selection may still be persisting its rotation: let it land, then hand the child what is stored NOW
       const late = codexInflight.get(account); if (late) await late.catch(() => {});
       const now_ = q.getAcct.get(account);
@@ -899,9 +906,9 @@ async function handlePrompt(req, res, p) {
       if (!auth) return promptReply(res, 503, { ok: false, error: 'codex login became unavailable before the run' });
     } else noteSelectable(1, { via: 'prompt' });
     logAccess(account, '', ip, 'prompt-select', 'ok');
-    recordPrompt({ account, host: '', ip, cwd: 'prompt-api', model: spec.model, prompt: b.prompt });
+    // Prompt bodies are never persisted or broadcast by this endpoint.
     const r = await runPrompt({ engine: spec.engine, model: spec.model, serviceTier: spec.service_tier, prompt: b.prompt, system: b.system, timeoutS, signal: ac.signal, account, token: tok, auth },
-      { leaseOpen: (scope) => promptLease(scope, account), leaseClose: (scope) => promptLease(scope, ''), syncBack: (a) => storeRotated(a, ip, account), rotationFailed: promptRotationFailed });
+      { leaseOpen: (scope) => promptLease(scope, account), leaseClose: () => {}, syncBack: (a) => storeRotated(a, ip, account), rotationFailed: promptRotationFailed });
     const ms = Date.now() - t0;
     logAccess(account, '', ip, 'prompt', `ok ${b.role} ${spec.engine}:${spec.model} ${ms}ms`);
     if (res.writableEnded || res.destroyed) return;
@@ -1308,6 +1315,7 @@ const server = http.createServer(async (req, res) => {
       if (!accountId) return json(res, 400, { error: 'account_id required' });
       const row = q.codexKeep.get(accountId);
       if (!row) { logAccess(null, host, ip, 'codex-keep', '404'); return json(res, 404, { error: 'no codex account for that account_id' }); }
+      if (codexBusy.has(row.account)) return json(res, 409, { error: 'account is in use by a prompt run' });
       let auth; try { auth = JSON.parse(decrypt(row.token_enc)); } catch { return json(res, 500, { error: 'decrypt failed' }); }
       logAccess(row.account, host, ip, 'codex-keep', 'ok');
       return json(res, 200, { account: row.account, kind: 'codex', auth_json: auth, last_refresh: auth.last_refresh, token_exp: row.token_exp, reauth_needed: row.reauth_needed, refresh_unknown: row.refresh_unknown, disabled: row.disabled });
@@ -1923,10 +1931,11 @@ function markRefreshUnknown(account, why) {
 
 // staleAccess: the access token the caller just got a 401 on — if the stored one already
 // differs, someone else refreshed in the meantime and re-spending the family would be waste.
-function refreshCodex(account, { staleAccess } = {}) {
+function refreshCodex(account, { staleAccess, promptOwner = false } = {}) {
   let p = codexInflight.get(account);
   // a prompt run holds a copy of this login: rotating the family under it would orphan the child's copy
-  if (!p && codexBusy.has(account)) return Promise.resolve({ error: 'in use by a prompt run', busy: true });
+  if (!p && shuttingDown) return Promise.resolve({ error: 'shutting down' });
+  if (!p && codexBusy.has(account) && !promptOwner) return Promise.resolve({ error: 'in use by a prompt run', busy: true });
   if (!p) {
     p = doRefreshCodex(account, staleAccess).finally(() => codexInflight.delete(account));
     codexInflight.set(account, p);
@@ -1990,7 +1999,7 @@ async function doRefreshCodex(account, staleAccess) {
 }
 // The credential a caller may use right now: refresh only when the access token is inside
 // the ahead-window; a failed EARLY refresh never withholds a token that's still valid.
-async function codexFresh(account) {
+async function codexFresh(account, { promptOwner = false } = {}) {
   // never hand out a pre-rotation token while a refresh for this account is running
   const inflight = codexInflight.get(account);
   if (inflight) await inflight.catch(() => {});
@@ -1999,7 +2008,7 @@ async function codexFresh(account) {
   const auth = readCodexAuth(row);
   if (!auth) return { decryptFail: true, error: 'decrypt' };
   if (row.token_exp == null || row.token_exp - nowS() >= CODEX.refreshAheadS()) return { auth };
-  const r = await refreshCodex(account);
+  const r = await refreshCodex(account, { promptOwner });
   if (r.ok) return { auth: r.auth };
   if (row.token_exp > nowS()) return { auth, refreshError: r.error, reauth: !!r.reauth };
   return { error: r.error, reauth: !!r.reauth };
@@ -2202,10 +2211,14 @@ function shutdown(code) {
   shuttingDown = true;
   try { server.close(); } catch { /* not listening */ }
   const exit = () => { try { db.close(); } catch { /* already closed */ } process.exit(code); };
-  if (promptRuns.size === 0) return exit();
+  if (promptRuns.size === 0 && codexInflight.size === 0) return exit();
+  for (const account of codexInflight.keys()) markRefreshUnknown(account, 'shutdown during refresh');
   const runs = [...promptRuns];
   for (const r of runs) r.abort();
-  Promise.race([Promise.allSettled(runs.map((r) => r.done)), new Promise((r) => setTimeout(r, 10000))]).then(exit);
+  Promise.race([Promise.allSettled([...runs.map((r) => r.done), ...codexInflight.values()]), new Promise((r) => setTimeout(r, CODEX.tokenTimeoutMs() + 10000))]).then(() => {
+    for (const account of codexInflight.keys()) markRefreshUnknown(account, 'shutdown before refresh completed');
+    exit();
+  });
 }
 
 // Only auto-start (listen + poll + supervise) when run directly. When imported
@@ -2218,10 +2231,10 @@ if (isMain) {
   for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { console.log(`[${sig}] shutting down`); shutdown(0); });
 
   // finished BEFORE the pollers start: a codex refresh must not spend a token a crashed run already rotated
-  if (promptApiOn()) {
+  {
     try { const r = await promptBootSweep(); if (r.removed) console.log('[prompt] boot sweep:', JSON.stringify(r)); }
     catch (e) { console.error('[prompt] boot sweep failed', String((e && e.message) || e)); }
-    promptSelfCheck();
+    if (promptApiOn()) promptSelfCheck();
   }
 
   // internal watchdog: WRITE-ping, not SELECT — in WAL mode readers never block

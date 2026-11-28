@@ -45,7 +45,7 @@ export function createModelMap(dbPath, log = (m) => console.error(m)) {
   let lastText = null, lastResult = null;
   return function current() {
     let text = null;
-    try { text = readFileSync(overridePath, 'utf8'); } catch { /* no override */ }
+    try { text = readFileSync(overridePath, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw new Error('cannot read model override: ' + e.code); }
     if (text === null) { lastText = null; lastResult = null; return { roles: bundled, source: 'bundled', path: BUNDLED }; }
     if (text !== lastText) {
       lastText = text;

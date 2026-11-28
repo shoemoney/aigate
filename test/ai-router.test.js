@@ -129,6 +129,7 @@ test('Code Mode: on for interactive claude, untouched for -p, caller value and A
   assert.equal(await cm(['hi']), 'CM=1', 'interactive');
   assert.equal(await cm(['-p', 'hi']), 'CM=unset', 'headless is left alone');
   assert.equal(await cm(['hi'], { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '0' }), 'CM=0', 'caller value wins');
+  assert.equal(await cm(['hi'], { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '' }), 'CM=', 'explicitly empty caller value wins');
   assert.equal(await cm(['hi'], { AI_NO_CODE_MODE: '1' }), 'CM=unset', 'opt-out');
 });
 

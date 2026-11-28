@@ -8,14 +8,14 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { makeVault } from '../src/lib.js';
-import { claudeArgs, codexArgs, codexSurface, parseClaude, parseCodex, promptParent } from '../src/prompt-runner.js';
-import { validateModels } from '../src/models.js';
+import { claudeArgs, codexArgs, codexSurface, parseClaude, parseCodex, promptParent, codexIsolation } from '../src/prompt-runner.js';
+import { validateModels, createModelMap } from '../src/models.js';
 
 const TOKEN = 'test-token-' + crypto.randomBytes(8).toString('hex');
 const TMP = mkdtempSync(join(tmpdir(), 'aigate-prompt-test-'));
@@ -73,6 +73,7 @@ function fakeMain() {
   if (isCodex && !fs.existsSync(process.env.CODEX_HOME || '')) { console.error('Error: failed to resolve CODEX_HOME'); process.exit(1); }
   if (isCodex && argv.includes('features')) {
     const known = cfg.features || ['shell_tool', 'unified_exec', 'plugins', 'apps', 'daemon_auto_start', 'goals', 'agent_message_board'];
+    if (argv.includes('--disable') && cfg.badFeatureCheck) { console.log('unparseable'); process.exit(cfg.badFeatureCheck === 'exit' ? 1 : 0); }
     const off = argv.flatMap((a, i) => (a === '--disable' ? [argv[i + 1]] : []));
     const sticky = cfg.sticky || ['unified_exec'];
     for (const k of known) console.log(k.padEnd(40) + 'stable'.padEnd(18) + String(k === 'agent_message_board' ? false : !(off.includes(k) && !sticky.includes(k))));
@@ -99,7 +100,8 @@ function fakeMain() {
         a.tokens.refresh_token = 'rt-rotated-by-fake';
         a.last_refresh = new Date(Date.now() + 60000).toISOString();
         fs.writeFileSync(authPath, JSON.stringify(a));
-      } else if (cfg.rewriteAuth === 'truncate') fs.writeFileSync(authPath, '{"tokens":{"refresh_token":"rt-half');
+      } else if (cfg.rewriteAuth === 'remove') fs.unlinkSync(authPath);
+      else if (cfg.rewriteAuth === 'truncate') fs.writeFileSync(authPath, '{"tokens":{"refresh_token":"rt-half');
       else fs.writeFileSync(authPath, JSON.stringify(a, null, 2) + '\n');   // same tokens, new formatting
     }
     const text = cfg.echo ? 'echo: ' + secretText() : (cfg.text || 'pong');
@@ -110,13 +112,14 @@ function fakeMain() {
         if (isCodex) { console.log(JSON.stringify({ type: 'error', message: "You've hit your usage limit" })); process.exit(1); }
         console.log(JSON.stringify({ type: 'result', is_error: true, result: 'Claude AI usage limit reached|123' })); process.exit(1);
       }
-      if (cfg.flood) { const chunk = 'x'.repeat(1 << 20) + '\n'; for (let i = 0; i < cfg.flood; i++) process.stdout.write(chunk); setInterval(() => {}, 1000); return; }
+      if (cfg.flood) { const chunk = (cfg.unicode ? '界' : 'x').repeat(1 << 20) + '\n'; for (let i = 0; i < cfg.flood; i++) process.stdout.write(chunk); setInterval(() => {}, 1000); return; }
       if (isCodex) {
         console.log('WARN noise line that is not json');
         console.log(JSON.stringify({ type: 'thread.started', thread_id: 't1' }));
         if (cfg.item) console.log(JSON.stringify({ type: 'item.started', item: { id: 'i9', type: cfg.item, command: 'ls' } }));
         if (cfg.errorItem) console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i8', type: 'error', message: cfg.errorItem } }));
         console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i0', type: 'agent_message', text } }));
+        if (cfg.turnFailed) console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'failed after partial output' } }));
         console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 21, cached_input_tokens: 0, output_tokens: 4 } }));
       } else {
         console.log('noise line before the result');
@@ -191,6 +194,10 @@ const t = (name, fn) => test(name, { timeout: 45000 }, fn);
 
 before(async () => {
   installFake('claude'); installFake('codex');
+  // Transport stub for fake-binary tests only. Real namespace isolation is tested separately below.
+  const sandbox = join(BIN, 'sandbox-stub');
+  writeFileSync(sandbox, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nunset PWD\nexec "$@"\n', { mode: 0o755 });
+  process.env.AIGATE_PROMPT_SANDBOX_BIN = sandbox;
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
@@ -363,11 +370,9 @@ t('each run dir is a 0700 child of a private 0700 parent owned by the server; HO
 });
 
 t('stdin carries the whole prompt and then EOF: a binary that reads stdin sees it at once instead of hanging', async () => {
-  const t0 = Date.now();
   const big = 'é'.repeat(30000) + '\n' + 'line two';
   assert.equal((await prompt({ role: 'code', prompt: big })).status, 200);
   assert.equal((await prompt({ role: 'gpt', prompt: big })).status, 200);
-  assert.ok(Date.now() - t0 < 2500, 'stdin never reached EOF');
   for (const rec of [recsOf('claude')[0], recsOf('codex')[0]]) { assert.equal(rec.stdinEof, true); assert.equal(rec.stdin, big); }
 });
 
@@ -544,7 +549,7 @@ t('output flood: the 16MB cap stops buffering, kills the child, 502', async () =
 // ---- codex auth.json round trip ---------------------------------------------------------------
 const leaseRows = () => db.prepare(`SELECT account, scope FROM spend_sessions WHERE via='prompt-api' ORDER BY id`).all().map((r) => ({ ...r }));
 
-t('codex: auth.json lands 0600 in a private CODEX_HOME; unchanged by the run -> vault untouched; lease opened then released', async () => {
+t('codex: auth.json lands 0600 in a private CODEX_HOME; unchanged by the run -> vault untouched; unique-scope attribution retained', async () => {
   const before = row('cx1').token_enc;
   const r = await prompt({ role: 'gpt', prompt: 'x' });
   assert.equal(r.status, 200);
@@ -556,8 +561,7 @@ t('codex: auth.json lands 0600 in a private CODEX_HOME; unchanged by the run -> 
   assert.equal(row('cx1').token_enc, before, 'vault row rewritten although nothing changed');
   assert.equal(db.prepare(`SELECT COUNT(*) c FROM access_log WHERE action='codex-sync'`).get().c, 0);
   const l = leaseRows();
-  assert.deepEqual(l.map((x) => x.account), ['cx1', '']);
-  assert.equal(l[0].scope, l[1].scope);
+  assert.deepEqual(l.map((x) => x.account), ['cx1']);
   assert.deepEqual(runDirs(), []);
 });
 
@@ -577,24 +581,24 @@ t('codex: a token the binary rotated mid-run is stored back through the /api/cod
   assert.equal(a.tokens.account_id, 'acct-prompt');
   assert.deepEqual(db.prepare(`SELECT result FROM access_log WHERE action='codex-sync'`).all().map((x) => x.result), ['applied']);
   assert.deepEqual(flags(), { refresh_unknown: 0, reauth_needed: 0 });
-  assert.deepEqual(leaseRows().map((x) => x.account), ['cx1', '']);
+  assert.deepEqual(leaseRows().map((x) => x.account), ['cx1']);
   clearRecs(); cfgOf('codex');
   assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 200);
   assert.equal(recsOf('codex')[0].authSha, sha(stored('cx1')));
 });
 
-t('codex: a run that rotated the token and then FAILED still stores it back and still releases the lease', async () => {
+t('codex: a run that rotated the token and then FAILED still stores it back and retains attribution', async () => {
   cfgOf('codex', { rewriteAuth: 'rotate', mode: 'fail' });
   assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 502);
   assert.equal(stored('cx1').tokens.refresh_token, 'rt-rotated-by-fake');
-  assert.deepEqual(leaseRows().map((x) => x.account), ['cx1', '']);
+  assert.deepEqual(leaseRows().map((x) => x.account), ['cx1']);
   assert.deepEqual(runDirs(), []);
 });
 
-t('codex: timeout releases the lease and the account; a TIMED-OUT run that rotated still stores the login', async () => {
+t('codex: timeout releases the account and retains attribution; a TIMED-OUT run that rotated still stores the login', async () => {
   cfgOf('codex', { mode: 'hang', ignoreTerm: true, rewriteAuth: 'rotate' });
   assert.equal((await prompt({ role: 'gpt', prompt: 'x', timeout_s: 5 })).status, 504);
-  assert.equal(leaseRows().at(-1).account, '');
+  assert.equal(leaseRows().at(-1).account, 'cx1');
   assert.equal(stored('cx1').tokens.refresh_token, 'rt-rotated-by-fake');
   assert.deepEqual(runDirs(), []);
 });
@@ -653,7 +657,7 @@ t('codex: a truncated auth.json (killed mid-write) flags the account and keeps t
   assert.ok(alertPosts.length >= 0 && await until(() => alertPosts.some((a) => /cx1/.test(a.text || ''))));
   db.prepare(`UPDATE accounts SET refresh_unknown=0 WHERE account='cx1'`).run();
   const sweep = await promptBootSweep();
-  assert.equal(sweep.flagged, 1); assert.deepEqual(runDirs(), []);
+  assert.equal(sweep.flagged, 1); assert.equal(leftoverDirs().length, 1);
   assert.deepEqual(flags(), { refresh_unknown: 1, reauth_needed: 0 });
 });
 
@@ -698,7 +702,7 @@ t('codex: SIGTERM of the server aborts in-flight runs and waits for their cleanu
   const cdb = join(TMP, 'child.db');
   const kid = spawn(process.execPath, [join(import.meta.dirname, '..', 'src', 'server.js')], {
     env: { PATH: process.env.PATH, HOME: TMP, PORT: String(port), HOST: '127.0.0.1', AIGATE_TOKEN: TOKEN, AIGATE_ENCRYPTION_KEY: ENC_KEY, AIGATE_DB: cdb, AIGATE_POLL_MS: '0', AIGATE_KEY_POLL_MS: '0', AIGATE_WATCHDOG_MS: '0',
-      AIGATE_PROMPT_API: '1', AIGATE_CODEX_BIN: fake.codex, AIGATE_CLAUDE_BIN: fake.claude, AIGATE_PROMPT_TMPDIR: RUNS, AIGATE_PROMPT_KILL_GRACE_MS: '300' },
+      AIGATE_PROMPT_API: '1', AIGATE_PROMPT_SANDBOX_BIN: process.env.AIGATE_PROMPT_SANDBOX_BIN, AIGATE_CODEX_BIN: fake.codex, AIGATE_CLAUDE_BIN: fake.claude, AIGATE_PROMPT_TMPDIR: RUNS, AIGATE_PROMPT_KILL_GRACE_MS: '300' },
     stdio: 'ignore' });
   const exited = new Promise((r) => kid.on('exit', (code) => r(code)));
   try {
@@ -849,16 +853,14 @@ t('responses and audit trail never contain a token, auth.json, the prompt tail, 
   for (const s of secrets) assert.ok(!trail.includes(s), 'audit trail leaked a secret');
   for (const m of ['PROMPT-TAIL-MARKER', 'SYSTEM-MARKER', 'ANSWER-MARKER']) assert.ok(!trail.includes(m), m + ' was logged');
   const logged = db.prepare(`SELECT account, cwd, model, prompt FROM request_log ORDER BY id`).all();
-  assert.equal(logged.length, 3);
-  assert.equal(logged[0].prompt, 'P'.repeat(400));
-  assert.equal(logged[0].account, 'cl1');
+  assert.equal(logged.length, 0);
   assert.ok(db.prepare(`SELECT 1 FROM access_log WHERE action='prompt' AND account='cl1' AND result LIKE 'ok code claude:sonnet%'`).get());
 });
 
 t('a DB failure between picking the account and spawning releases the codex account (no stuck busy flag)', async () => {
-  db.exec('ALTER TABLE request_log RENAME TO request_log_x');
+  db.exec(`CREATE TRIGGER no_prompt_audit BEFORE INSERT ON access_log WHEN NEW.action='prompt-select' AND NEW.result='ok' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
   const r1 = await prompt({ role: 'gpt', prompt: 'x' });
-  db.exec('ALTER TABLE request_log_x RENAME TO request_log');
+  db.exec('DROP TRIGGER no_prompt_audit');
   assert.equal(r1.status, 500);
   assert.deepEqual(promptStats().busy, []);
   assert.equal(recsOf('codex').length, 0);
@@ -924,4 +926,175 @@ t('argument arrays are what the report says they are', () => {
   assert.deepEqual(claudeArgs({ model: 'opus' }).includes('--system-prompt-file'), false);
   assert.deepEqual(codexArgs({ model: 'gpt-6.1-sol', serviceTier: 'priority', cwd: '/w', disable: ['shell_tool', 'plugins'] }), ['exec', '--json', '-m', 'gpt-6.1-sol', '-c', 'service_tier="priority"',
     '--skip-git-repo-check', '-s', 'read-only', '--ephemeral', '--ignore-user-config', '--ignore-rules', '-c', 'web_search="disabled"', '--disable', 'shell_tool', '--disable', 'plugins', '--color', 'never', '-C', '/w', '-']);
+});
+
+
+t('failed Codex turn rejects partial output', async () => {
+  cfgOf('codex', { turnFailed: true, text: 'partial answer' });
+  const r = await prompt({ role: 'gpt', prompt: 'x' });
+  assert.equal(r.status, 502);
+  assert.ok(!(await r.text()).includes('partial answer'));
+});
+
+t('multibyte output hits the byte cap before 16M characters', async () => {
+  cfgOf('claude', { flood: 6, unicode: true });
+  const r = await prompt({ role: 'docs', prompt: 'x' });
+  assert.equal(r.status, 502); assert.match((await r.json()).error, /output too large/);
+});
+
+t('second feature inspection must succeed and cover the known feature set', async () => {
+  for (const badFeatureCheck of ['exit', 'empty']) {
+    cfgOf('codex', { badFeatureCheck });
+    await assert.rejects(codexSurface(process.env, { force: true }), /cannot verify codex features/);
+  }
+  cfgOf('codex'); await codexSurface(process.env, { force: true });
+});
+
+t('missing auth halts the account and retains its recovery directory', async () => {
+  cfgOf('codex', { rewriteAuth: 'remove' });
+  assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 200);
+  assert.equal(flags().refresh_unknown, 1);
+  assert.equal(leftoverDirs().length, 1);
+  assert.equal((await promptBootSweep()).flagged, 1);
+  assert.equal(leftoverDirs().length, 1);
+});
+
+t('failed boot storage is retained and retried successfully', async () => {
+  cfgOf('codex', { rewriteAuth: 'rotate' });
+  db.exec(`CREATE TRIGGER no_sync BEFORE UPDATE OF token_enc ON accounts BEGIN SELECT RAISE(ABORT, 'nope'); END`);
+  assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 200);
+  assert.equal((await promptBootSweep()).removed, 0);
+  assert.equal(leftoverDirs().length, 1);
+  db.exec('DROP TRIGGER no_sync');
+  assert.equal((await promptBootSweep()).removed, 1);
+  assert.equal(stored('cx1').tokens.refresh_token, 'rt-rotated-by-fake');
+});
+
+t('equal timestamps with different refresh tokens preserve the leftover', async () => {
+  const dir = join(PARENT, 'r-tied'); mkdirSync(join(dir, 'codex'), { recursive: true });
+  writeFileSync(join(dir, 'codex', 'auth.json'), JSON.stringify({ ...CODEX_AUTH, tokens: { ...CODEX_AUTH.tokens, refresh_token: 'rt-conflicting-tie' } }));
+  writeFileSync(join(dir, 'account'), JSON.stringify({ account: 'cx1' }));
+  assert.equal((await promptBootSweep()).removed, 0);
+  assert.equal(flags().refresh_unknown, 1);
+  assert.ok(existsSync(join(dir, 'codex', 'auth.json')));
+});
+
+t('busy account cannot be selected, handed out, synced, or overwritten', async () => {
+  cfgOf('codex', { mode: 'sleep', ms: 1200 });
+  const running = prompt({ role: 'gpt', prompt: 'x' });
+  assert.ok(await until(() => promptStats().busy.includes('cx1')));
+  assert.equal((await fetch(base + '/api/select?kind=codex', { headers: H })).status, 503);
+  assert.equal((await fetch(base + '/api/codex/auth?account_id=acct-prompt', { headers: H })).status, 409);
+  assert.equal((await fetch(base + '/api/codex/sync', { method: 'POST', headers: H, body: JSON.stringify({ auth_json: CODEX_AUTH }) })).status, 409);
+  assert.equal((await addAccount({ account: 'cx1', kind: 'codex', auth_json: CODEX_AUTH })).status, 409);
+  assert.equal((await running).status, 200);
+});
+
+t('relative CLI paths use the server working directory', async () => {
+  const { relative } = await import('node:path');
+  process.env.AIGATE_CLAUDE_BIN = relative(process.cwd(), fake.claude);
+  process.env.AIGATE_CODEX_BIN = relative(process.cwd(), fake.codex);
+  assert.equal((await prompt({ role: 'docs', prompt: 'x' })).status, 200);
+  assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 200);
+});
+
+t('unreadable override is surfaced instead of silently using bundled models', () => {
+  mkdirSync(join(TMP, 'models.json'));
+  try { assert.throws(() => createModelMap(DB)(), /cannot read model override/); }
+  finally { rmSync(join(TMP, 'models.json'), { recursive: true }); }
+});
+
+t('real Codex isolation hides the vault, server process, and adjacent files', () => {
+  const dir = join(PARENT, 'r-isolation'); mkdirSync(join(dir, 'work'), { recursive: true });
+  const marker = join(TMP, 'host-only-marker'); writeFileSync(marker, 'host-only');
+  const check = `const fs = require('fs'); if (fs.existsSync(${JSON.stringify(marker)}) || fs.existsSync(${JSON.stringify(DB)}) || fs.existsSync('/proc/${process.pid}/environ')) process.exit(2); console.log('isolated');`;
+  const isolated = codexIsolation(process.execPath, ['-e', check], dir, { ...process.env, AIGATE_PROMPT_SANDBOX_BIN: '/usr/bin/bwrap' });
+  const result = spawnSync(isolated.bin, isolated.args, { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /isolated/);
+});
+
+
+t('shutdown during a partial body read refuses registration', async () => {
+  const result = new Promise((resolve, reject) => {
+    const req = http.request(base + '/api/prompt', { method: 'POST', headers: H }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    req.on('error', reject);
+    req.write('{"role":"gpt",');
+    setTimeout(() => { setShuttingDown(true); req.end('"prompt":"x"}'); }, 50);
+  });
+  try { assert.equal(await result, 503); assert.equal(promptStats().active, 0); assert.equal(recsOf('codex').length, 0); }
+  finally { setShuttingDown(false); }
+});
+
+t('Codex refuses to run without the isolation executable', async () => {
+  const saved = process.env.AIGATE_PROMPT_SANDBOX_BIN;
+  process.env.AIGATE_PROMPT_SANDBOX_BIN = join(TMP, 'missing-sandbox');
+  try { assert.equal((await prompt({ role: 'gpt', prompt: 'x' })).status, 503); assert.equal(recsOf('codex').length, 0); }
+  finally { process.env.AIGATE_PROMPT_SANDBOX_BIN = saved; }
+});
+
+async function childServer(extra = {}) {
+  const kid = spawn(process.execPath, [join(import.meta.dirname, '..', 'src', 'server.js')], {
+    env: { PATH: process.env.PATH, HOME: TMP, PORT: '0', HOST: '127.0.0.1', AIGATE_TOKEN: TOKEN,
+      AIGATE_ENCRYPTION_KEY: ENC_KEY, AIGATE_DB: DB, AIGATE_POLL_MS: '0', AIGATE_KEY_POLL_MS: '0',
+      AIGATE_WATCHDOG_MS: '0', AIGATE_PROMPT_API: '0', AIGATE_PROMPT_TMPDIR: RUNS, ...extra },
+    stdio: ['ignore', 'pipe', 'ignore'] });
+  const exited = new Promise((r) => kid.on('exit', r));
+  let output = ''; kid.stdout.on('data', (c) => { output += c; });
+  return { kid, exited, ready: () => /aigate on http/.test(output) };
+}
+
+t('startup recovers leftover logins even with the prompt API disabled', async () => {
+  const dir = join(PARENT, 'r-disabled-recovery'); mkdirSync(join(dir, 'codex'), { recursive: true });
+  const rotated = { ...CODEX_AUTH, tokens: { ...CODEX_AUTH.tokens, refresh_token: 'rt-disabled-recovery' }, last_refresh: new Date(Date.now() + 60000).toISOString() };
+  writeFileSync(join(dir, 'codex', 'auth.json'), JSON.stringify(rotated));
+  writeFileSync(join(dir, 'account'), JSON.stringify({ account: 'cx1' }));
+  const child = await childServer();
+  try {
+    assert.ok(await until(() => child.ready(), 10000));
+    assert.equal(stored('cx1').tokens.refresh_token, 'rt-disabled-recovery');
+    assert.ok(!existsSync(dir));
+  } finally { child.kid.kill('SIGTERM'); await child.exited; }
+});
+
+t('shutdown waits beyond ten seconds for a pre-run refresh and persists its rotation', async () => {
+  let release, contacted;
+  const arrived = new Promise((r) => { contacted = r; });
+  const endpoint = http.createServer((req, res) => {
+    req.resume(); req.on('end', () => { contacted(); release = setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ access_token: jwt({ exp: now() + 10 * 86400 }), refresh_token: 'rt-slow-shutdown' }));
+    }, 11000); });
+  });
+  await new Promise((r) => endpoint.listen(0, '127.0.0.1', r));
+  const port = await new Promise((r) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  db.prepare(`UPDATE accounts SET token_exp=? WHERE account='cx1'`).run(now() + 345600 + 60);
+  const child = await childServer({ PORT: String(port), AIGATE_PROMPT_API: '1', AIGATE_CODEX_BIN: fake.codex,
+    AIGATE_PROMPT_SANDBOX_BIN: process.env.AIGATE_PROMPT_SANDBOX_BIN, AIGATE_CODEX_TOKEN_TIMEOUT_MS: '20000',
+    AIGATE_CODEX_TOKEN_URL: `http://127.0.0.1:${endpoint.address().port}/token` });
+  let request;
+  try {
+    assert.ok(await until(() => child.ready(), 10000));
+    request = fetch(`http://127.0.0.1:${port}/api/prompt`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'gpt', prompt: 'x' }) }).catch(() => null);
+    await Promise.race([arrived, sleep(5000).then(() => { throw new Error('refresh never started'); })]);
+    child.kid.kill('SIGTERM');
+    assert.equal(await child.exited, 0);
+    assert.equal(stored('cx1').tokens.refresh_token, 'rt-slow-shutdown');
+    assert.equal(flags().refresh_unknown, 0);
+  } finally {
+    child.kid.kill('SIGKILL'); await child.exited;
+    clearTimeout(release); endpoint.closeAllConnections(); await new Promise((r) => endpoint.close(r));
+    if (request) await request;
+  }
+});
+
+
+t('boot sweep leaves an active run owned by a live process intact', async () => {
+  cfgOf('codex', { mode: 'sleep', ms: 1000 });
+  const running = prompt({ role: 'gpt', prompt: 'x' });
+  assert.ok(await until(() => recsOf('codex').length === 1));
+  const dir = dirname(recsOf('codex')[0].env.CODEX_HOME);
+  assert.ok(existsSync(join(dir, 'owner.json')));
+  assert.deepEqual(await promptBootSweep(), { offered: 0, flagged: 0, removed: 0 });
+  assert.ok(existsSync(join(dir, 'codex', 'auth.json')));
+  assert.equal((await running).status, 200);
 });
