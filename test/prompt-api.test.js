@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { makeVault } from '../src/lib.js';
 import { claudeArgs, codexArgs, codexSurface, parseClaude, parseCodex, promptParent, codexIsolation } from '../src/prompt-runner.js';
@@ -1103,4 +1104,51 @@ t('boot sweep leaves an active run owned by a live process intact', async () => 
   assert.deepEqual(await promptBootSweep(), { offered: 0, flagged: 0, removed: 0 });
   assert.ok(existsSync(join(dir, 'codex', 'auth.json')));
   assert.equal((await running).status, 200);
+});
+
+t('default recovery root follows the installation outside its working directory', () => {
+  const install = join(TMP, 'install-root');
+  mkdirSync(join(install, 'src'), { recursive: true });
+  mkdirSync(join(install, 'data'), { recursive: true });
+  const module = join(install, 'src', 'prompt-runner.js');
+  writeFileSync(join(install, 'package.json'), '{"type":"module"}');
+  writeFileSync(module, readFileSync(join(import.meta.dirname, '..', 'src', 'prompt-runner.js')));
+  const run = (env) => spawnSync(process.execPath, ['--input-type=module', '-e',
+    `const { promptParent } = await import(${JSON.stringify(pathToFileURL(module).href)}); console.log(promptParent(${JSON.stringify(env)}));`],
+  { cwd: TMP, encoding: 'utf8', timeout: 5000 });
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const defaultRoot = run({});
+  assert.equal(defaultRoot.status, 0, defaultRoot.stderr);
+  assert.equal(defaultRoot.stdout.trim(), join(install, 'data', `aigate-prompt-${uid}`));
+  const explicitDb = run({ AIGATE_DB: DB });
+  assert.equal(explicitDb.status, 0, explicitDb.stderr);
+  assert.equal(explicitDb.stdout.trim(), join(TMP, `aigate-prompt-${uid}`));
+  const override = run({ AIGATE_DB: DB, AIGATE_PROMPT_TMPDIR: RUNS });
+  assert.equal(override.status, 0, override.stderr);
+  assert.equal(override.stdout.trim(), PARENT);
+});
+
+t('shutdown contains per-account flag and audit failures through drain and deadline', () => {
+  for (const failure of ['audit', 'flag']) {
+    for (const pending of [false, true]) {
+      const sql = failure === 'audit'
+        ? `CREATE TEMP TRIGGER shutdown_fail BEFORE INSERT ON access_log BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`
+        : `CREATE TEMP TRIGGER shutdown_fail BEFORE UPDATE OF refresh_unknown ON accounts BEGIN SELECT RAISE(ABORT, 'fixture flag failure'); END`;
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+        const { db, codexInflight, shutdown } = await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, '..', 'src', 'server.js')).href)});
+        db.exec(${JSON.stringify(sql)});
+        codexInflight.set('cx1', ${pending ? 'new Promise(() => {})' : 'Promise.resolve()'});
+        codexInflight.set('cl1', ${pending ? 'new Promise(() => {})' : 'Promise.resolve()'});
+        const realTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = (fn, ms) => { console.log('deadline armed', ms); return realTimeout(fn, 20); };
+        shutdown(0);
+      `], { cwd: TMP, env: { PATH: process.env.PATH, HOME: TMP, AIGATE_TOKEN: TOKEN,
+        AIGATE_ENCRYPTION_KEY: ENC_KEY, AIGATE_DB: DB, AIGATE_PROMPT_TMPDIR: RUNS },
+        encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, 0, `${failure} pending=${pending}: ${result.stderr}`);
+      assert.match(result.stdout, /deadline armed/);
+      assert.ok((result.stderr.match(/could not flag in-flight refresh/g) || []).length >= 2, result.stderr);
+      if (!pending) assert.equal((result.stderr.match(/could not flag in-flight refresh/g) || []).length, 4, 'both accounts are attempted before and after draining');
+    }
+  }
 });

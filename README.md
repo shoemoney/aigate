@@ -352,6 +352,14 @@ The installer writes the `aigate-*.sh` scripts, `hydrate.sh`, and `env` into `~/
 
 A `--model` flag selects the route and is stripped before the binary sees it. Headless `-p` on the Claude route auto-adds `--dangerously-skip-permissions` so it never hangs on the trust prompt.
 
+Claude-in-Chrome takes precedence over experimental Code Mode: interactive `ai`
+and `ai --chrome` set Code Mode to `0`, including when it was enabled in the caller's
+environment. Use `ai --no-chrome` to get the interactive Code Mode default.
+With Chrome disabled, an explicit `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` value wins;
+`AI_NO_CODE_MODE=1` skips that default. Headless `-p` and `--print` keep their own
+Code Mode settings. [Claude's Code Mode documentation](https://code.claude.com/docs/en/code-mode)
+lists Chrome as unavailable in Code Mode.
+
 **Codex route (`aigate-codex.sh`).** It asks `GET /api/select?kind=codex`, backs up any existing `auth.json` once (`auth.json.bak-pre-aigate-*`), writes the picked account's `auth.json` atomically with mode 600, then runs the real `codex`. `-p`/`--print` becomes `codex exec` with clean stdout, and on a usage-limit failure it parks the account via `POST /api/events/limit` and retries the next one (up to three). A token that codex rotated locally is synced back to aigate on exit, and before a new pick if it differs from the vault's copy. If aigate is down, unauthorized, or has no account, it says why on stderr and runs plain `codex` on the existing login. Defaults: model `gpt-6.1-sol` (`AI_GPT_MODEL`), effort `high` (`AI_GPT_EFFORT`), and approvals/sandbox bypassed unless `AI_GPT_YOLO=0` or you pass your own sandbox flags. `AI_CODEX_FORCE=1` silences the "another codex is running" warning; `AIGATE_CODEX_BIN` and `AIGATE_CODEX_HOME` override the binary and home.
 
 **Desktop apps.** `ai desktop codex` runs the keeper, then selects and writes through `aigate-codex.sh --write-only` (sticky: if another codex is live on this `CODEX_HOME` its account is kept, and the account actually written is the one reported), then quits and relaunches the ChatGPT/Codex app, which reads that file at start, so the switch is real. `ai desktop claude` is **display-only**: it launches Claude.app and prints which account aigate recommends, but cannot switch it. Measured on 2026-08-20, Claude for Desktop spawns its Code runtime through a helper that overwrites `CLAUDE_CODE_OAUTH_TOKEN` with the app's own signed-in credential, so the app runs on whatever account is signed in inside it. Sign in to the recommended account yourself.

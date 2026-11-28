@@ -2212,12 +2212,20 @@ function shutdown(code) {
   try { server.close(); } catch { /* not listening */ }
   const exit = () => { try { db.close(); } catch { /* already closed */ } process.exit(code); };
   if (promptRuns.size === 0 && codexInflight.size === 0) return exit();
-  for (const account of codexInflight.keys()) markRefreshUnknown(account, 'shutdown during refresh');
+  const flagInflight = (why) => {
+    for (const account of codexInflight.keys()) {
+      try { markRefreshUnknown(account, why); }
+      catch { console.error('[shutdown] could not flag in-flight refresh for', account); }
+    }
+  };
+  // Arm the deadline before any storage-dependent bookkeeping or cleanup.
+  const deadline = new Promise((r) => setTimeout(r, CODEX.tokenTimeoutMs() + 10000));
+  flagInflight('shutdown during refresh');
   const runs = [...promptRuns];
   for (const r of runs) r.abort();
-  Promise.race([Promise.allSettled([...runs.map((r) => r.done), ...codexInflight.values()]), new Promise((r) => setTimeout(r, CODEX.tokenTimeoutMs() + 10000))]).then(() => {
-    for (const account of codexInflight.keys()) markRefreshUnknown(account, 'shutdown before refresh completed');
-    exit();
+  Promise.race([Promise.allSettled([...runs.map((r) => r.done), ...codexInflight.values()]), deadline]).then(() => {
+    try { flagInflight('shutdown before refresh completed'); }
+    finally { exit(); }
   });
 }
 
@@ -2280,4 +2288,4 @@ if (isMain) {
 
 export { promptBootSweep, codexInflight, storeRotated, promptStats, server, db, pollUsage, pollProviderKeys, backupNow, openDb, isWeakToken, authFail, authLocked, authOk, shortHost };
 const setShuttingDown = (v) => { shuttingDown = v; };   // test hook: shutdown() itself exits the process
-export { setShuttingDown };
+export { setShuttingDown, shutdown };

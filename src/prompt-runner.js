@@ -10,6 +10,7 @@
 import { spawn } from 'node:child_process';
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export class PromptError extends Error {
   constructor(status, message, extra = {}) { super(message); this.status = status; Object.assign(this, extra); }
@@ -35,7 +36,7 @@ const OVERLOAD_RX = /overloaded_error|\b529\b/i;
 // local user can plant (a symlink, a pre-made dir, a stray CLAUDE.md inside) is ever used, and the boot sweep
 // only ever reads files that live under it.
 export function promptParent(env = process.env) {
-  const root = env.AIGATE_PROMPT_TMPDIR || dirname(resolve(env.AIGATE_DB || 'data/aigate.db'));
+  const root = env.AIGATE_PROMPT_TMPDIR || dirname(resolve(env.AIGATE_DB || fileURLToPath(new URL('../data/aigate.db', import.meta.url))));
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
   const parent = join(root, `aigate-prompt-${uid}`);
   try { mkdirSync(parent, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw new PromptError(500, `cannot create ${parent}: ${e.code}`); }
