@@ -1011,8 +1011,10 @@ t('unreadable override is surfaced instead of silently using bundled models', ()
 t('real Codex isolation hides the vault, server process, and adjacent files', () => {
   const dir = join(PARENT, 'r-isolation'); mkdirSync(join(dir, 'work'), { recursive: true });
   const marker = join(TMP, 'host-only-marker'); writeFileSync(marker, 'host-only');
-  const check = `const fs = require('fs'); if (fs.existsSync(${JSON.stringify(marker)}) || fs.existsSync(${JSON.stringify(DB)}) || fs.existsSync('/proc/${process.pid}/environ')) process.exit(2); console.log('isolated');`;
-  const isolated = codexIsolation(process.execPath, ['-e', check], dir, { ...process.env, AIGATE_PROMPT_SANDBOX_BIN: '/usr/bin/bwrap' });
+  // Hosted CI installs Node outside the mounted runtime tree. Use the system shell
+  // to test the boundary without widening it to include the runner's /opt directory.
+  const check = 'test ! -e "$1" && test ! -e "$2" && test ! -e "$3" && echo isolated';
+  const isolated = codexIsolation('/bin/sh', ['-c', check, 'isolation-check', marker, DB, `/proc/${process.pid}/environ`], dir, { ...process.env, AIGATE_PROMPT_SANDBOX_BIN: '/usr/bin/bwrap' });
   const result = spawnSync(isolated.bin, isolated.args, { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /isolated/);
 });
