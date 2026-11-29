@@ -143,6 +143,9 @@ test('Code Mode: Chrome takes precedence; --no-chrome enables the interactive de
   assert.equal(await cm(['--print', 'hi'], { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '1' }), 'CM=1', 'headless caller value is untouched');
   assert.equal(await cm(['--no-chrome', '--chrome', 'hi']), 'CM=0', 'last explicit Chrome flag wins');
   assert.equal(await cm(['--chrome', '--no-chrome', 'hi']), 'CM=1', 'last explicit no-Chrome flag wins');
+  writeFileSync(join(sb.ag, 'aigate-run.sh'), '#!/bin/bash\nexit 7\n');
+  await assert.rejects(cm(['hi']), { code: 'ERR_ASSERTION', actual: 7, expected: 0 });
+  assert.equal(existsSync(out), false, 'a failed launch cannot reuse the previous capture');
 });
 
 function startMock(handler) {
