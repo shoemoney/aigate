@@ -125,7 +125,12 @@ test('Code Mode: Chrome takes precedence; --no-chrome enables the interactive de
   const sb = sandbox(); t.after(sb.cleanup);
   const out = join(sb.dir, 'cm.out');
   writeFileSync(join(sb.ag, 'aigate-run.sh'), `#!/bin/bash\necho "CM=\${CLAUDE_CODE_EXPERIMENTAL_CODE_MODE-unset}" > "${out}"\n`);
-  const cm = async (args, env) => { await ai(sb, args, env); return readFileSync(out, 'utf8').trim(); };
+  const cm = async (args, env) => {
+    rmSync(out, { force: true });
+    const result = await ai(sb, args, env);
+    assert.equal(result.code, 0, result.stderr);
+    return readFileSync(out, 'utf8').trim();
+  };
   assert.equal(await cm(['hi']), 'CM=0', 'default Chrome stays available');
   assert.equal(await cm(['--chrome', 'hi']), 'CM=0', 'explicit Chrome stays available');
   assert.equal(await cm(['hi'], { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '1' }), 'CM=0', 'default Chrome wins over inherited Code Mode');
