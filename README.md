@@ -352,6 +352,14 @@ The installer writes the `aigate-*.sh` scripts, `hydrate.sh`, and `env` into `~/
 
 A `--model` flag selects the route and is stripped before the binary sees it. Headless `-p` on the Claude route auto-adds `--dangerously-skip-permissions` so it never hangs on the trust prompt.
 
+Claude-in-Chrome takes precedence over experimental Code Mode: interactive `ai`
+and `ai --chrome` set Code Mode to `0`, including when it was enabled in the caller's
+environment. Use `ai --no-chrome` to get the interactive Code Mode default.
+With Chrome disabled, an explicit `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` value wins;
+`AI_NO_CODE_MODE=1` skips that default. Headless `-p` and `--print` keep their own
+Code Mode settings. [Claude's Code Mode documentation](https://code.claude.com/docs/en/code-mode)
+lists Chrome as unavailable in Code Mode.
+
 **Codex route (`aigate-codex.sh`).** It asks `GET /api/select?kind=codex`, backs up any existing `auth.json` once (`auth.json.bak-pre-aigate-*`), writes the picked account's `auth.json` atomically with mode 600, then runs the real `codex`. `-p`/`--print` becomes `codex exec` with clean stdout, and on a usage-limit failure it parks the account via `POST /api/events/limit` and retries the next one (up to three). A token that codex rotated locally is synced back to aigate on exit, and before a new pick if it differs from the vault's copy. If aigate is down, unauthorized, or has no account, it says why on stderr and runs plain `codex` on the existing login. Defaults: model `gpt-6.1-sol` (`AI_GPT_MODEL`), effort `high` (`AI_GPT_EFFORT`), and approvals/sandbox bypassed unless `AI_GPT_YOLO=0` or you pass your own sandbox flags. `AI_CODEX_FORCE=1` silences the "another codex is running" warning; `AIGATE_CODEX_BIN` and `AIGATE_CODEX_HOME` override the binary and home.
 
 **Desktop apps.** `ai desktop codex` runs the keeper, then selects and writes through `aigate-codex.sh --write-only` (sticky: if another codex is live on this `CODEX_HOME` its account is kept, and the account actually written is the one reported), then quits and relaunches the ChatGPT/Codex app, which reads that file at start, so the switch is real. `ai desktop claude` is **display-only**: it launches Claude.app and prints which account aigate recommends, but cannot switch it. Measured on 2026-08-20, Claude for Desktop spawns its Code runtime through a helper that overwrites `CLAUDE_CODE_OAUTH_TOKEN` with the app's own signed-in credential, so the app runs on whatever account is signed in inside it. Sign in to the recommended account yourself.
@@ -540,6 +548,8 @@ Use `Authorization: Bearer $AIGATE_TOKEN` for machine clients. The dashboard use
 | `POST` | `/api/events/usage` | set an account's 5h/7d % — the **client statusline-feed** path (the server-side poller writes usage straight to the DB); an omitted or non-numeric window keeps its stored value, a number outside 0–100 is `400`; **404 on unknown account** |
 | `POST` | `/api/events/limit` | `{account, minutes?}` — **TTL-park** an over-limit account (default **15m**, `minutes` clamped 1–360; real usage untouched, auto-unparks when the TTL passes); **404 on unknown account** |
 | `POST` | `/api/events/prompt` | log a prompt `{account, host, cwd, model, prompt}` |
+| `POST` | `/api/prompt` | **feature-flagged (`AIGATE_PROMPT_API=1`, otherwise `404`) · `Authorization: Bearer $AIGATE_TOKEN` only (dashboard cookie and `x-api-key` get `401`).** `{role, prompt, system?, timeout_s?}` runs ONE prompt through the **official `claude`/`codex` binary** on a vaulted account and returns `{ok, role, engine, model, served_model, account, text, usage:{input_tokens, output_tokens}, duration_ms}` (`served_model` is `null` for Codex: no event names it). Roles: `plan`/`orchestrate` → `fable`, `review` → `opus`, `code` → `sonnet`, `docs` → `haiku` (aliases, so the CLI resolves "latest"), `gpt` → Codex `gpt-6.1-sol` at `service_tier=priority`; any other body field, a raw `model` included, is `400`. `prompt` 1–100000 chars, `system` ≤ 20000, `timeout_s` 5–600 (default 120). The prompt is sent on the binary's stdin, never argv. Status codes: `400` bad input / unknown role (lists valid roles) · `401` not the admin bearer · `413` body over 1MB · `429` + `Retry-After` over `AIGATE_PROMPT_CONCURRENCY`, or that Codex account already has a run · `500` internal error / run-dir parent not private · `502` binary failed, output over 16MB, or **tool use detected** (Codex emitted any item other than message/reasoning/error; text discarded) · `503` binary really missing, no account with headroom, account rate-limited (parked 15m), or the Codex login could not be refreshed for the run · `504` timed out (process group killed). A client disconnect kills a Claude run; a Codex run always finishes and syncs its rotated login. See [COMPLIANCE.md](COMPLIANCE.md#-the-prompt-api) |
+| `GET` | `/api/models` | same flag and auth: the active role → model map and where it was loaded from (`src/models.json`, or `models.json` beside `AIGATE_DB` when present and valid), plus `codex_surface` `{disable, still_on}`: the Codex features the runner switches off and the ones that stay effectively on anyway |
 | `GET` | `/api/providers` | the 67-provider catalog (id, name, key prefix, base URL) |
 | `GET` / `POST` | `/api/keys` | list (**no secrets**, `first8…last4#hash8` hints (`hash8` = first 8 hex of the full key's SHA-256; upsert and `?exclude=` match the whole hint string), `stale` flag) / add `{provider, key, label}` — **sanitized**: trims + un-quotes, **400** on `export`/`NAME=` pastes, provider lowercased, non-fatal `warning` for uncataloged providers **or a key that doesn't match the catalog prefix** |
 | `POST` | `/api/keys/import` | **bulk import** `[{provider,key,label}]` (or `{keys:[…]}`) — one result row per key so a bad entry doesn't sink the batch (max 200) |
@@ -618,6 +628,12 @@ Same posture on the OpenAI wire: point the client at `http://<aigate>/v1` with t
 | `AIGATE_CODEX_TOKEN_TIMEOUT_MS` | `60000` | timeout for the token call; generous because a refresh that was sent but timed out cannot be safely retried |
 | `AIGATE_CODEX_LEDGER` | `<db dir>/codex-ledger.json` | path of the refresh ledger used by the restore guard |
 | `AIGATE_SPEND_RETENTION_DAYS` | `400` | days of spend events (and session mappings) to keep; pruned during the daily snapshot. `0` keeps everything |
+| `AIGATE_PROMPT_API` | `0` | set `1` to enable `POST /api/prompt` and `GET /api/models` (needs the official `claude`/`codex` binaries; the Docker image installs both) |
+| `AIGATE_PROMPT_CONCURRENCY` | `2` | prompt runs in flight at once; more get `429` with `Retry-After`, no queue |
+| `AIGATE_CLAUDE_BIN` · `AIGATE_CODEX_BIN` | `claude` · `codex` | binaries the prompt API spawns |
+| `AIGATE_PROMPT_TMPDIR` | database directory | root under which the server makes its private `0700` `aigate-prompt-<uid>/` parent and one `0700` dir per run; must be persistent and writable (failed recovery is retained for retry at every boot, even when the API is disabled) |
+| `AIGATE_PROMPT_SANDBOX_BIN` | `bwrap` | trusted Bubblewrap executable; Codex requires Linux namespaces and sees only system runtimes, certificates, DNS config, and its run directory. No unisolated fallback. Install CLIs under `/usr` (including `/usr/local`) |
+| `AIGATE_PROMPT_KILL_GRACE_MS` | `5000` | SIGTERM → SIGKILL grace when a run times out or its client disconnects |
 | `AIGATE_VERSION` | *(empty = package.json)* | override served version string (`/health` + `/api/capabilities`); fleet tar-path deploy stamps the sha. |
 
 See `.env.example` for the fully-commented list.
@@ -717,3 +733,5 @@ This project is dedicated to **[Theo Browne](https://t3.gg)**. His enthusiasm fo
 [Interface](#screenshots) · [Installation](#quick-start) · [API](#api-reference) · [Configuration](#configuration)
 
 </div>
+
+Prompt requests are separate operations, with no idempotency or retry guarantee. Do not automatically retry a disconnected request: Codex continues to completion so its rotated login can be stored. The prompt API logs operation metadata only, never prompt bodies or answers. Codex isolation shares the host network for provider connections; it does not provide an outbound network allowlist. Docker hosts must permit Bubblewrap user and PID namespaces; otherwise Codex requests fail closed. Requests are also refused when execution features remain enabled after inspection. When increasing the token refresh timeout, increase Compose `stop_grace_period` to cover it plus cleanup.

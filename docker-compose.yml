@@ -3,6 +3,8 @@ services:
     build: .
     container_name: aigate
     restart: unless-stopped
+    # Allow the default 60s token refresh deadline plus runner cleanup to complete.
+    stop_grace_period: 90s
     # bypass docker embedded DNS: its first upstream (pihole via docker-proxy) drops container-subnet queries, costing ~9s/request in retries
     dns: ["1.1.1.1", "8.8.8.8"]
     ports: ["20200:20200"]

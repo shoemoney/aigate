@@ -260,6 +260,23 @@ for a in ${rest[@]+"${rest[@]}"}; do case "$a" in
 esac; done
 skip=(); [ "$has_skip" = 0 ] && [ -z "${AI_SAFE:-}" ] && skip=(--dangerously-skip-permissions)
 
+# Chrome and Code Mode are incompatible. Keep Chrome available by default,
+# including when the caller inherited a Code Mode setting. --no-chrome enables
+# the interactive Code Mode default; headless sessions keep their own settings.
+cm_interactive=1; cm_chrome=1
+for a in ${rest[@]+"${rest[@]}"}; do case "$a" in
+  -p|--print) cm_interactive=0;;
+  --chrome) cm_chrome=1;;
+  --no-chrome) cm_chrome=0;;
+esac; done
+if [ "$cm_interactive" = 1 ]; then
+  if [ "$cm_chrome" = 1 ]; then
+    export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0
+  elif [ -z "${AI_NO_CODE_MODE:-}" ]; then
+    export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="${CLAUDE_CODE_EXPERIMENTAL_CODE_MODE-1}"
+  fi
+fi
+
 if [ -x "$AG/aigate-run.sh" ] && [ -n "${AIGATE_URL:-}" ]; then
   exec "$AG/aigate-run.sh" ${skip[@]+"${skip[@]}"} ${chrome[@]+"${chrome[@]}"} ${rest[@]+"${rest[@]}"}
 fi
