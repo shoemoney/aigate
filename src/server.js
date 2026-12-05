@@ -1162,6 +1162,7 @@ const server = http.createServer(async (req, res) => {
           throw error;
         }
       };
+      if (b.cap_pct === null) return json(res, 400, { error: 'use PATCH /api/accounts/:name to clear a cap' });
       const cap = parseCap(b.cap_pct);
       if (cap.error) return json(res, 400, { error: cap.error });
       const kind = b.kind === undefined ? 'claude' : String(b.kind);
@@ -1189,6 +1190,7 @@ const server = http.createServer(async (req, res) => {
         if (written === null) return json(res, 409, { error: 'account ' + b.account + ' already exists' });
         ledgerNote(n.auth);
         logAccess(b.account, '', reqIp(req), prior ? 'account-overwrite' : 'account-add', b.label || n.email || '');
+        if (b.cap_pct !== undefined) logAccess(b.account, '', reqIp(req), 'account-cap', `cap ${cap.value}%`);
         broadcast('accounts', q.listAccounts.all());
         return json(res, 200, { ok: true, account: b.account, kind: 'codex', email: n.email, plan: n.plan });
       }
@@ -1231,6 +1233,7 @@ const server = http.createServer(async (req, res) => {
       });
       if (written === null) return json(res, 409, { error: 'account ' + b.account + ' already exists' });
       logAccess(b.account, '', reqIp(req), existed ? 'account-overwrite' : 'account-add', b.label || '');
+      if (b.cap_pct !== undefined) logAccess(b.account, '', reqIp(req), 'account-cap', `cap ${cap.value}%`);
       broadcast('accounts', q.listAccounts.all());
       return json(res, 200, tok.startsWith('sk-ant-') ? { ok: true }
         : { ok: true, warning: "doesn't look like a setup token (sk-ant-…)" });
@@ -1368,7 +1371,7 @@ const server = http.createServer(async (req, res) => {
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       });
       if (updated.changes === 0) return json(res, 404, { error: 'unknown account ' + name });
-      if (b.account !== undefined || b.label !== undefined || oauth || !capSent)
+      if (newName !== name || label !== row.label || oauth || !capSent)
         logAccess(newName, '', reqIp(req), 'account-rename', name === newName ? 'label update' : name + ' → ' + newName);
       if (capSent) logAccess(newName, '', reqIp(req), 'account-cap', cap.value == null ? 'cap cleared' : `cap ${cap.value}%`);
       broadcast('accounts', q.listAccounts.all());

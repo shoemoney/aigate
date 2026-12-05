@@ -31,13 +31,14 @@ async function fixture(t, options = {}) {
   const vault = makeVault(randomBytes(32));
   db.exec(`CREATE TABLE accounts(account TEXT PRIMARY KEY,label TEXT,token_enc TEXT,kind TEXT DEFAULT 'claude',token_exp INTEGER,
     disabled INTEGER DEFAULT 0,reauth_needed INTEGER DEFAULT 0,parked_until TEXT,
-    five_hour_pct REAL DEFAULT 0,seven_day_pct REAL DEFAULT 0,five_hour_reset REAL,seven_day_reset REAL,usage_updated TEXT)`);
+    five_hour_pct REAL DEFAULT 0,seven_day_pct REAL DEFAULT 0,five_hour_reset REAL,seven_day_reset REAL,usage_updated TEXT,cap_pct INTEGER)`);
   let now = BASE;
   const pool = await createClaudePool({ db, ...vault, clock: () => now, probe: async () => ({ status: 200, rawHeaders: quota(), observedAt: now }), ...options });
   t.after(async () => { await pool.stop(); db.close(); });
   return { db, pool, now: () => now, advance: ms => { now += ms; }, add: (name, token = 'sk-ant-oat01-test-' + name, extra = {}) => {
     db.prepare('INSERT INTO accounts(account,label,token_enc,kind,disabled,reauth_needed,parked_until,token_exp) VALUES(?,?,?,?,?,?,?,?)')
       .run(name, name, vault.encrypt(token), extra.kind || 'claude', extra.disabled || 0, extra.reauth_needed || 0, extra.parked_until || null, extra.token_exp || null);
+    if (extra.cap_pct != null) db.prepare('UPDATE accounts SET cap_pct=? WHERE account=?').run(extra.cap_pct, name);
   }, replace: (name, token) => db.prepare('UPDATE accounts SET token_enc=? WHERE account=?').run(vault.encrypt(token), name) };
 }
 
@@ -412,4 +413,21 @@ test('probe cancellation and capture failure stop egress; HTTP deadline is bound
   const closed = new Promise(resolve => outgoing.once('close', resolve));
   deadline(); await rejection; await closed;
   assert.equal(outgoing.destroyed, true); assert.equal(hits, 1);
+});
+
+test('cap_pct: pool skips an account at/over its cap, picks it under; uncapped unchanged; next_account respects it', async t => {
+  const f = await fixture(t);
+  f.add('capped', undefined, { cap_pct: 50 }); f.add('plain');
+  f.pool.observeHeaders('capped', quota(.4, .4, BASE + 100000));
+  f.pool.observeHeaders('plain', quota(.97, .97, BASE + 200000));
+  let st = f.pool.status();
+  assert.equal(st.next_account, 'capped');
+  assert.equal(st.accounts.find(a => a.account === 'capped').cap_pct, 50);
+  assert.equal(st.accounts.find(a => a.account === 'plain').cap_pct, null);
+  assert.equal(st.accounts.find(a => a.account === 'plain').eligible, true);   // 97% uncapped: no cutoff in the pool
+  f.pool.observeHeaders('capped', quota(.2, .5, BASE + 100000));
+  st = f.pool.status();
+  const c = st.accounts.find(a => a.account === 'capped');
+  assert.equal(c.eligible, false); assert.equal(c.reason, 'over_cap');
+  assert.equal(st.next_account, 'plain');
 });

@@ -135,14 +135,21 @@ test('POST validates cap_pct and re-adding a token preserves the existing cap', 
 test('codex accounts take a cap too', async () => {
   const auth = { tokens: { id_token: 'a.' + Buffer.from(JSON.stringify({ email: 'c@x.io', exp: 4102444800 })).toString('base64url') + '.c', access_token: 'at', refresh_token: 'rt', account_id: 'acct-cap' } };
   const r = await api('/api/accounts', 'POST', { kind: 'codex', account: 'cx', auth_json: auth, cap_pct: 30 });
-  if (r.status === 200) {
-    assert.equal((await accountRow('cx')).cap_pct, 30);
-    assert.equal((await api('/api/accounts/cx', 'PATCH', { cap_pct: 55 })).status, 200);
-    assert.equal((await accountRow('cx')).cap_pct, 55);
-  } else {
-    // auth shape rejected by the importer: fall back to a raw row so the PATCH path is still covered
-    db.prepare("INSERT INTO accounts(account,token_enc,kind) VALUES('cx','x','codex')").run();
-    assert.equal((await api('/api/accounts/cx', 'PATCH', { cap_pct: 55 })).status, 200);
-    assert.equal((await accountRow('cx')).cap_pct, 55);
-  }
+  assert.equal(r.status, 200);
+  assert.equal((await accountRow('cx')).cap_pct, 30);
+  assert.ok(db.prepare("SELECT 1 FROM access_log WHERE account='cx' AND action='account-cap' AND result='cap 30%'").get());
+  assert.equal((await api('/api/accounts/cx', 'PATCH', { cap_pct: 55 })).status, 200);
+  assert.equal((await accountRow('cx')).cap_pct, 55);
+});
+
+test('POST cap_pct:null is rejected, POST cap logs account-cap, cap-only PATCH logs no rename', async () => {
+  const r = await api('/api/accounts', 'POST', { account: 'capped', setup_token: 'sk-ant-oat01-x', cap_pct: null });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /use PATCH/);
+  assert.equal((await api('/api/accounts', 'POST', { account: 'logged', setup_token: 'sk-ant-oat01-l', cap_pct: 25 })).status, 200);
+  assert.ok(db.prepare("SELECT 1 FROM access_log WHERE account='logged' AND action='account-cap' AND result='cap 25%'").get());
+  const row = await accountRow('logged');
+  const before = db.prepare("SELECT COUNT(*) n FROM access_log WHERE account='logged' AND action='account-rename'").get().n;
+  assert.equal((await api('/api/accounts/logged', 'PATCH', { account: 'logged', label: row.label || '', cap_pct: 26 })).status, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM access_log WHERE account='logged' AND action='account-rename'").get().n, before);
 });

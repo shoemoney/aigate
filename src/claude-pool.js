@@ -41,8 +41,8 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
   )`);
   if (!db.prepare('PRAGMA table_info(claude_pool_usage)').all().some(column => column.name === 'generation'))
     db.exec('ALTER TABLE claude_pool_usage ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
-  const allAccounts = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until FROM accounts WHERE kind='claude' AND token_enc IS NOT NULL ORDER BY account");
-  const getAccount = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until FROM accounts WHERE account=? AND kind='claude' AND token_enc IS NOT NULL");
+  const allAccounts = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct FROM accounts WHERE kind='claude' AND token_enc IS NOT NULL ORDER BY account");
+  const getAccount = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct FROM accounts WHERE account=? AND kind='claude' AND token_enc IS NOT NULL");
   const getMeta = db.prepare('SELECT * FROM claude_pool_metadata WHERE account=?');
   const getUsage = db.prepare('SELECT * FROM claude_pool_usage WHERE account=?');
   const ensureUsage = db.prepare(`INSERT INTO claude_pool_usage(account,fingerprint) VALUES(?,?)
@@ -111,7 +111,8 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
     else if (!five.fresh || !seven.fresh) reason = 'usage_stale';
     else if (five.remaining_pct <= 0 || seven.remaining_pct <= 0) reason = 'exhausted';
     else if (inFlight >= maxInFlight) reason = 'in_flight_limit';
-    return { account: row.account, label: row.label || '', eligible: reason == null, reason,
+    else if (row.cap_pct != null && Math.max(five.used_pct, seven.used_pct) >= row.cap_pct) reason = 'over_cap';
+    return { account: row.account, label: row.label || '', cap_pct: row.cap_pct ?? null, eligible: reason == null, reason,
       quota_scope: scopeId, credential_expires_at: iso(expiry), in_flight: inFlight,
       cooldown_until: activeBlocks.length ? iso(Math.max(...activeBlocks.map(block => block.until_ms))) : null,
       cooldowns: row.invalid ? [] : db.prepare('SELECT * FROM claude_pool_blocks').all().filter(block => sharedKeys(row).has(block.scope_key) && block.model_family && block.until_ms > now)
