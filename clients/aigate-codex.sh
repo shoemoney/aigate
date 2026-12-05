@@ -378,6 +378,7 @@ cut = float(sys.argv[3])
 for r in rows if isinstance(rows, list) else []:
     if r.get("account") != sys.argv[2]: continue
     pct = max(float(r.get("five_hour_pct") or 0), float(r.get("seven_day_pct") or 0))
+    if r.get("cap_pct") is not None: cut = float(r["cap_pct"])
     bad = r.get("parked") or r.get("reauth_needed") or r.get("disabled") or pct >= cut
     sys.exit(0 if bad else 1)
 sys.exit(1)

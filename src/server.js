@@ -286,6 +286,10 @@ for (const [col, ddl] of [['kind', `TEXT NOT NULL DEFAULT 'claude'`], ['plan', '
 for (const [col, ddl] of [['oauth_attempted_at', 'INTEGER NOT NULL DEFAULT 0'], ['oauth_retry_at', 'INTEGER NOT NULL DEFAULT 0'], ['oauth_enc', 'TEXT'], ['oauth_expires_at', 'INTEGER'], ['oauth_refreshed_at', 'INTEGER'], ['oauth_reauth_needed', 'INTEGER NOT NULL DEFAULT 0'], ['oauth_refresh_unknown', 'INTEGER NOT NULL DEFAULT 0']])
   if (!db.prepare('PRAGMA table_info(accounts)').all().some((c) => c.name === col))
     db.exec(`ALTER TABLE accounts ADD COLUMN ${col} ${ddl}`);
+// migration: optional per-account usage cap (percent). REPLACES the global CUTOFF for that one account
+// (COALESCE(cap_pct, CUTOFF)); NULL = global behaviour.
+if (!db.prepare(`PRAGMA table_info(accounts)`).all().some((c) => c.name === 'cap_pct'))
+  db.exec(`ALTER TABLE accounts ADD COLUMN cap_pct INTEGER`);
 // migration: board cards gained an optional target host (route a card to a specific worker box)
 if (!db.prepare(`PRAGMA table_info(board_cards)`).all().some((c) => c.name === 'host'))
   db.exec(`ALTER TABLE board_cards ADD COLUMN host TEXT DEFAULT ''`);
@@ -324,21 +328,22 @@ const q = {
   // reauth_needed=0 on re-add: the recovery flow (setup-token → re-POST the fresh token) must
   // clear the poller's 401-flag NOW, else the account stays unselectable up to a full poll cycle.
   // parked_until/disabled are deliberately untouched — parking is usage-driven, disabling is manual.
-  upsertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id) VALUES(?,?,?,?,?,?,?)
+  upsertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id,cap_pct) VALUES(?,?,?,?,?,?,?,?)
     ON CONFLICT(account) DO UPDATE SET token_enc=excluded.token_enc, label=excluded.label, reauth_needed=0,
-      kind=excluded.kind, plan=excluded.plan, token_exp=excluded.token_exp, ext_id=excluded.ext_id, refresh_unknown=0`),
+      kind=excluded.kind, plan=excluded.plan, token_exp=excluded.token_exp, ext_id=excluded.ext_id, refresh_unknown=0, cap_pct=COALESCE(excluded.cap_pct, cap_pct)`),
   // Setup intake can explicitly require a new name. The PRIMARY KEY arbitrates
   // this across processes; a preflight read alone would race another writer.
-  insertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id) VALUES(?,?,?,?,?,?,?)`),
+  insertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id,cap_pct) VALUES(?,?,?,?,?,?,?,?)`),
+  setCap: db.prepare(`UPDATE accounts SET cap_pct=? WHERE account=?`),
   // parked computed in the SAME clock domain as pickRanked — clients get a plain 0/1
   // instead of parsing a bare sqlite UTC string (no Z) in the right timezone.
-  listAccounts: db.prepare(`SELECT (oauth_enc IS NOT NULL) AS has_full_login,oauth_expires_at,oauth_reauth_needed,oauth_refresh_unknown,account,label,kind,plan,token_exp,ext_id,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,usage_updated,disabled,reauth_needed,refresh_unknown,parked_until,
+  listAccounts: db.prepare(`SELECT (oauth_enc IS NOT NULL) AS has_full_login,oauth_expires_at,oauth_reauth_needed,oauth_refresh_unknown,account,label,kind,plan,cap_pct,token_exp,ext_id,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,usage_updated,disabled,reauth_needed,refresh_unknown,parked_until,
     (parked_until IS NOT NULL AND parked_until > datetime('now')) AS parked,
     CAST(strftime('%s','now') - strftime('%s', usage_updated) AS INTEGER) AS usage_age_s,
     (token_enc IS NOT NULL) AS has_token FROM accounts ORDER BY account`),
   getToken: db.prepare(`SELECT token_enc,kind FROM accounts WHERE account=?`),
   // full non-secret state + the ciphertext for ONE account (codex select/refresh/sync paths)
-  getAcct: db.prepare(`SELECT account,kind,token_enc,ext_id,plan,token_exp,reauth_needed,disabled,refresh_unknown,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset FROM accounts WHERE account=?`),
+  getAcct: db.prepare(`SELECT account,kind,cap_pct,token_enc,ext_id,plan,token_exp,reauth_needed,disabled,refresh_unknown,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset FROM accounts WHERE account=?`),
   codexByExt: db.prepare(`SELECT account,token_enc FROM accounts WHERE kind='codex' AND ext_id=?`),
   codexKeep: db.prepare(`SELECT account,token_enc,token_exp,reauth_needed,disabled,refresh_unknown FROM accounts WHERE kind='codex' AND ext_id=?`),
   setRefreshUnknown: db.prepare(`UPDATE accounts SET refresh_unknown=? WHERE account=?`),
@@ -380,7 +385,7 @@ const q = {
   // handing out a dead token would just make the client's codex fail. A refresh_unknown codex row
   // is skipped too: its stored refresh token may already be spent, so it must never reach a box.
   pickRanked: db.prepare(`SELECT account,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,plan,token_exp FROM accounts
-    WHERE kind=?1 AND disabled=0 AND reauth_needed=0 AND token_enc IS NOT NULL AND max(five_hour_pct,seven_day_pct) < ?2
+    WHERE kind=?1 AND disabled=0 AND reauth_needed=0 AND token_enc IS NOT NULL AND max(five_hour_pct,seven_day_pct) < COALESCE(cap_pct, ?2)
       AND (parked_until IS NULL OR parked_until <= datetime('now'))
       AND (?1 <> 'codex' OR token_exp IS NULL OR token_exp > CAST(strftime('%s','now') AS INTEGER))
       AND (?1 <> 'codex' OR refresh_unknown=0)
@@ -495,6 +500,9 @@ function logAccess(account, host, ip, action, result) {
 // for being out of quota. Without it, a routine "two accounts are over their 7-day
 // window" reads on /health as selectable<accounts with parked/reauth/disabled all 0 —
 // an unexplained gap that gets escalated as a suspected outage every time it happens.
+// cap_pct: integer 1..100 or null (clear). undefined = not sent.
+const parseCap = (v) => v === undefined || v === null ? { value: null }
+  : Number.isInteger(v) && v >= 1 && v <= 100 ? { value: v } : { error: 'cap_pct must be an integer 1..100, or null to clear' };
 const tally = (list, cutoff = CUTOFF, kind = 'claude') => {
   let parked = 0, reauth = 0, disabled = 0, over_cutoff = 0, refresh_unknown = 0;
   for (const a of list) {
@@ -503,7 +511,7 @@ const tally = (list, cutoff = CUTOFF, kind = 'claude') => {
     if (kind === 'codex') refresh_unknown += a.refresh_unknown || 0;
     // mirrors pickRanked's WHERE exactly: the other gates first, then the usage test
     if (!a.disabled && !a.reauth_needed && a.has_token && !a.parked && !(kind === 'codex' && a.refresh_unknown)
-        && Math.max(a.five_hour_pct, a.seven_day_pct) >= cutoff) over_cutoff++;
+        && Math.max(a.five_hour_pct, a.seven_day_pct) >= (a.cap_pct ?? cutoff)) over_cutoff++;
   }
   return { parked, reauth, disabled, over_cutoff, ...(kind === 'codex' ? { refresh_unknown } : {}) };
 };
@@ -1125,11 +1133,13 @@ const server = http.createServer(async (req, res) => {
       const out = { claude: [], codex: [] };
       for (const a of q.listAccounts.all()) {
         const kind = a.kind === 'codex' ? 'codex' : 'claude';
+        const cutoff = a.cap_pct ?? CUTOFF;
         out[kind].push({
           account: a.account, label: a.label, plan: a.plan,
           status: a.disabled ? 'disabled' : a.reauth_needed ? 'reauth_needed' : a.refresh_unknown ? 'refresh_unknown' : a.parked ? 'parked'
             : kind === 'codex' && a.token_exp != null && a.token_exp * 1000 <= now ? 'token_expired'
-            : Math.max(a.five_hour_pct || 0, a.seven_day_pct || 0) >= CUTOFF ? 'at_limit' : 'ok',
+            : Math.max(a.five_hour_pct || 0, a.seven_day_pct || 0) >= cutoff ? 'at_limit' : 'ok',
+          cap_pct: a.cap_pct ?? null, cutoff,
           // Pro Codex plans have no short window (reset stays null) — hide it rather than show a fake 0%
           five_hour: win(a.five_hour_pct, a.five_hour_reset, kind === 'codex' && a.five_hour_reset == null),
           seven_day: win(a.seven_day_pct, a.seven_day_reset, false),
@@ -1152,6 +1162,8 @@ const server = http.createServer(async (req, res) => {
           throw error;
         }
       };
+      const cap = parseCap(b.cap_pct);
+      if (cap.error) return json(res, 400, { error: cap.error });
       const kind = b.kind === undefined ? 'claude' : String(b.kind);
       if (kind !== 'claude' && kind !== 'codex') return json(res, 400, { error: "kind must be 'claude' or 'codex'" });
       if (kind === 'codex') {
@@ -1173,7 +1185,7 @@ const server = http.createServer(async (req, res) => {
         if (dup && dup.account !== b.account) return json(res, 409, { error: 'that ChatGPT account is already vaulted as ' + dup.account });
         if (prior && codexInflight.has(b.account)) return json(res, 409, { error: 'a refresh is in flight for ' + b.account + ' — retry in a moment' });
         if (prior && codexBusy.has(b.account)) return json(res, 409, { error: 'a prompt run holds ' + b.account + ' — retry in a moment' });
-        const written = durably(() => writeAccount(b.account, encrypt(JSON.stringify(n.auth)), b.label || n.email || '', 'codex', n.plan, n.exp, n.account_id));
+        const written = durably(() => writeAccount(b.account, encrypt(JSON.stringify(n.auth)), b.label || n.email || '', 'codex', n.plan, n.exp, n.account_id, cap.value));
         if (written === null) return json(res, 409, { error: 'account ' + b.account + ' already exists' });
         ledgerNote(n.auth);
         logAccess(b.account, '', reqIp(req), prior ? 'account-overwrite' : 'account-add', b.label || n.email || '');
@@ -1211,7 +1223,7 @@ const server = http.createServer(async (req, res) => {
       const written = durably(() => {
         db.exec('BEGIN IMMEDIATE');
         try {
-          const result = writeAccount(b.account, encrypt(tok), b.label || '', 'claude', null, null, null);
+          const result = writeAccount(b.account, encrypt(tok), b.label || '', 'claude', null, null, null, cap.value);
           if (result !== null && oauth) saveClaudeOauth(b.account, oauth.auth, false);
           db.exec('COMMIT');
           return result;
@@ -1331,13 +1343,16 @@ const server = http.createServer(async (req, res) => {
       // the in-flight refresh persists its rotation by NAME — renaming under it would lose the token
       if ((newName !== name && codexInflight.has(name)) || claudeOauthInflight.has(name)) return json(res, 409, { error: 'a refresh is in flight for ' + name + ' — retry in a moment' });
       if (newName !== name && codexBusy.has(name)) return json(res, 409, { error: 'a prompt run holds ' + name + ' — retry in a moment' });
+      const capSent = b.cap_pct !== undefined;
+      const cap = parseCap(b.cap_pct);
+      if (cap.error) return json(res, 400, { error: cap.error });
       let oauth;
       if (b.oauth_json !== undefined) {
         if (row.kind !== 'claude') return json(res, 400, { error: 'oauth_json is for kind=claude accounts' });
         oauth = normalizeClaudeOauth(b.oauth_json);
         if (oauth.error) return json(res, 400, { error: oauth.error });
       }
-      if (b.account === undefined && b.label === undefined && !oauth) return json(res, 400, { error: 'nothing to update' });
+      if (b.account === undefined && b.label === undefined && !oauth && !capSent) return json(res, 400, { error: 'nothing to update' });
       const label = b.label === undefined ? row.label : String(b.label);
       // .changes guard like the sibling mutation routes: deleted between our read and the
       // UPDATE (TOCTOU) must 404, not return {ok:true} over a silent no-op.
@@ -1347,14 +1362,17 @@ const server = http.createServer(async (req, res) => {
           if (oauth) saveClaudeOauth(name, oauth.auth, false);
           const result = newName === name ? q.updateAccount.run(newName, label, name)
             : claudePool.renameAccount(name, newName, { label });
+          if (capSent && result.changes) q.setCap.run(cap.value, newName);
           db.exec('COMMIT');
           return result;
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       });
       if (updated.changes === 0) return json(res, 404, { error: 'unknown account ' + name });
-      logAccess(newName, '', reqIp(req), 'account-rename', name === newName ? 'label update' : name + ' → ' + newName);
+      if (b.account !== undefined || b.label !== undefined || oauth || !capSent)
+        logAccess(newName, '', reqIp(req), 'account-rename', name === newName ? 'label update' : name + ' → ' + newName);
+      if (capSent) logAccess(newName, '', reqIp(req), 'account-cap', cap.value == null ? 'cap cleared' : `cap ${cap.value}%`);
       broadcast('accounts', q.listAccounts.all());
-      return json(res, 200, { ok: true, account: newName, label });
+      return json(res, 200, { ok: true, account: newName, label, ...(capSent ? { cap_pct: cap.value } : {}) });
     }
     if (p.startsWith('/api/accounts/') && p.endsWith('/disabled') && req.method === 'POST') {
       const name = decodeURIComponent(p.split('/')[3]); const b = await body(req);
@@ -1391,7 +1409,7 @@ const server = http.createServer(async (req, res) => {
       broadcast('accounts', q.listAccounts.all());
       const worst = Math.max(Number(r.five ?? 0), Number(r.seven ?? 0));
       return json(res, 200, { account: name, five: r.five ?? null, seven: r.seven ?? null,
-        alive: r.alive !== false, maxed: worst >= CUTOFF ? 1 : 0 });
+        alive: r.alive !== false, maxed: worst >= (q.getAcct.get(name)?.cap_pct ?? CUTOFF) ? 1 : 0 });
     }
 
     // --- the selector: hand out the best account's token (audited) ---
