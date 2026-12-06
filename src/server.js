@@ -106,7 +106,7 @@ const CODEX = {
 const CLAUDE_OAUTH = {
   tokenUrl: () => process.env.AIGATE_CLAUDE_OAUTH_TOKEN_URL || 'https://platform.claude.com/v1/oauth/token',
   clientId: () => process.env.AIGATE_CLAUDE_OAUTH_CLIENT_ID || '9d1c250a-e61b-44d9-88ed-5944d1962f5e',
-  refreshAheadMs: () => Math.max(0, envNum('AIGATE_CLAUDE_OAUTH_REFRESH_AHEAD_S', 21600)) * 1000,
+  refreshAheadMs: () => Math.max(0, envNum('AIGATE_CLAUDE_OAUTH_REFRESH_AHEAD_S', 3600)) * 1000,
   timeoutMs: () => envNum('AIGATE_CLAUDE_OAUTH_TOKEN_TIMEOUT_MS', 60000),
 };
 const clampLimit = (v) => { if (v == null || v === '') return 100; const n = Number(v); return Number.isFinite(n) ? Math.max(1, Math.min(Math.trunc(n), 1000)) : 100; };
@@ -2014,6 +2014,9 @@ async function doRefreshClaudeOauth(account) {
   return {};
 }
 function claudeOauthDue(row) {
+  // Anthropic revokes the previous access token on refresh, killing every running
+  // claude session still holding it. Refresh as late as is safe (1 h before expiry)
+  // rather than at half-life; a freshly handed-out token still gets at least an hour.
   const lifetime = Math.max(0, row.oauth_expires_at - row.oauth_refreshed_at);
   const lead = Math.min(CLAUDE_OAUTH.refreshAheadMs(), lifetime / 2);
   return row.oauth_expires_at - Date.now() < lead || Date.now() - row.oauth_refreshed_at >= 86400000;

@@ -110,7 +110,7 @@ test('full login missing uses same ranked pick and setup token with a reason; ex
 });
 
 test('near-expiry refresh is single-flight, request matches binary, rotated login is durable before handout', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   let release, enter;
   const entered = new Promise((r) => { enter = r; }); const released = new Promise((r) => { release = r; });
   const defaultHandler = handler;
@@ -133,7 +133,7 @@ test('near-expiry refresh is single-flight, request matches binary, rotated logi
 });
 
 for (const status of [400, 401]) test(`${status} invalid_grant affects full login only and never retries`, async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin(); const setup = row().token_enc;
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin(); const setup = row().token_enc;
   handler = () => ({ status, body: { error: 'invalid_grant', error_description: login().refreshToken } });
   for (let i = 0; i < 3; i++) assert.equal((await (await select('?full=1')).json()).full_unavailable, 'needs_reauth');
   await tickClaudeOauth(); assert.equal(hits.length, 1); assert.equal(row().reauth_needed, 0); assert.equal(row().oauth_reauth_needed, 1); assert.equal(row().token_enc, setup);
@@ -141,7 +141,7 @@ for (const status of [400, 401]) test(`${status} invalid_grant affects full logi
 });
 
 for (const reply of [{ status: 503, body: 'outage' }, { status: 200, body: 'bad JSON' }, { status: 200, body: { access_token: 'incomplete' } }, { drop: true }]) test(`uncertain ${JSON.stringify(reply)} halts refresh until reimport`, async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin(); handler = () => reply;
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin(); handler = () => reply;
   assert.equal((await (await select('?full=1')).json()).full_unavailable, 'refresh_unknown');
   await select('?full=1'); await tickClaudeOauth(); assert.equal(hits.length, 1);
   assert.equal(row().oauth_refresh_unknown, 1); assert.equal(row().reauth_needed, 0);
@@ -186,7 +186,7 @@ test('responses, access logs, broadcasts metadata and console output never conta
 });
 
 test('before-send failure permits retry; crash-pending state blocks refresh', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   const realFetch = globalThis.fetch;
   globalThis.fetch = (url, ...args) => {
     if (String(url) === process.env.AIGATE_CLAUDE_OAUTH_TOKEN_URL)
@@ -204,7 +204,7 @@ test('before-send failure permits retry; crash-pending state blocks refresh', as
 });
 
 test('failed persistence never hands out rotated access and leaves refresh halted', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   db.exec("CREATE TEMP TRIGGER fail_oauth_write BEFORE UPDATE OF oauth_enc ON accounts BEGIN SELECT RAISE(ABORT,'disk failure'); END");
   try {
     const j = await (await select('?full=1')).json();
@@ -237,7 +237,7 @@ for (const reply of [
   { status: 400, body: { error: 'invalid_request' } },
   { status: 400, body: { error: 'invalid_scope' } },
 ]) test(`retryable refusal ${JSON.stringify(reply)} keeps login usable and backs off`, async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   handler = () => reply;
   const started = Date.now();
   const j = await (await select('?full=1')).json();
@@ -253,7 +253,7 @@ for (const reply of [
 });
 
 test('transient rotated-pair write failure retries without spending the refresh token again', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   const defaultHandler = handler;
   handler = (hit) => {
     db.exec("CREATE TEMP TRIGGER transient_oauth BEFORE UPDATE OF oauth_enc ON accounts BEGIN SELECT RAISE(ABORT,'SQLITE_BUSY'); END");
@@ -267,7 +267,7 @@ test('transient rotated-pair write failure retries without spending the refresh 
 });
 
 test('failed pending-marker write preserves normal select response and setup token', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   db.exec("CREATE TEMP TRIGGER marker_fail BEFORE UPDATE OF oauth_refresh_unknown ON accounts BEGIN SELECT RAISE(ABORT,'disk failure'); END");
   try {
     const response = await select('?full=1'); assert.equal(response.status, 200);
@@ -277,7 +277,7 @@ test('failed pending-marker write preserves normal select response and setup tok
 });
 
 test('losing pending-marker compare-and-set never sends a refresh', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   db.exec("CREATE TEMP TRIGGER marker_lost BEFORE UPDATE OF oauth_refresh_unknown ON accounts WHEN NEW.oauth_refresh_unknown=1 BEGIN SELECT RAISE(IGNORE); END");
   try {
     const j = await (await select('?full=1')).json();
@@ -287,7 +287,7 @@ test('losing pending-marker compare-and-set never sends a refresh', async () => 
 });
 
 test('handout wait is bounded for valid and expired access tokens while refresh continues', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   await add({ account: 'two', oauth_json: login({ expiresAt: Date.now() - 1000 }) });
   let release;
   const blocked = new Promise((r) => { release = r; });
@@ -318,6 +318,16 @@ test('refresh lead is capped at half lifetime and attempts have a ten-minute min
   await tickClaudeOauth(); assert.equal(hits.length, 2);
 });
 
+test('default 1h lead: 8h token is not refreshed at half-life but is refreshed with 1h left', async () => {
+  await add({ oauth_json: login({ expiresAt: Date.now() + 8 * 3600000 }) });
+  // Simulate T+4h: 4h elapsed, 4h remaining. Lifetime 8h, lead = min(1h, 4h) = 1h.
+  db.prepare('UPDATE accounts SET oauth_refreshed_at=?,oauth_expires_at=?').run(Date.now() - 4 * 3600000, Date.now() + 4 * 3600000);
+  await select('?full=1'); await tickClaudeOauth(); assert.equal(hits.length, 0);
+  // Simulate T+7h+1s: 1h-1s remaining, which is inside the 1h lead.
+  db.prepare('UPDATE accounts SET oauth_refreshed_at=?,oauth_expires_at=?').run(Date.now() - 7 * 3600000 - 1000, Date.now() + 3600000 - 1000);
+  await select('?full=1'); assert.equal(hits.length, 1);
+});
+
 test('intake rejects seconds, wrong token families and identical tokens', async () => {
   for (const extra of [
     { expiresAt: 1800000000 }, { refreshTokenExpiresAt: 1800000000 },
@@ -341,7 +351,7 @@ test('PATCH rename and full-login import roll back together on write failure', a
 });
 
 test('token endpoint timeout stays uncertain and is never retried', async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   process.env.AIGATE_CLAUDE_OAUTH_TOKEN_TIMEOUT_MS = '30';
   handler = async () => { await new Promise((r) => setTimeout(r, 100)); return { body: {} }; };
   try {
@@ -353,7 +363,7 @@ test('token endpoint timeout stays uncertain and is never retried', async () => 
 });
 
 for (const competingWrite of ['pending', 'ciphertext']) test(`compare-and-set rejects concurrent ${competingWrite} change after refresh read`, async () => {
-  await add({ oauth_json: login({ expiresAt: Date.now() + 3600000 }) }); ageLogin();
+  await add({ oauth_json: login({ expiresAt: Date.now() + 30 * 60000 }) }); ageLogin();
   // Interleave a committed competing write between reading the login and claiming
   // it. This exercises each SQL predicate, not just the same-process promise map.
   const prototype = Object.getPrototypeOf(db.prepare('SELECT 1'));

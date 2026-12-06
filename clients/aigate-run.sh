@@ -37,16 +37,21 @@ select_acct(){
   printf '%s' "$o"
 }
 # Called in the parent shell so the fallback warning is emitted once across retries.
-code_mode_warned=0
+code_mode_warned=0; full_exp=""
 code_mode_token(){
+  full_exp=""
   [ "${CLAUDE_CODE_EXPERIMENTAL_CODE_MODE:-}" = 1 ] || return 0
   local fulltok; fulltok="$(printf '%s' "$resp" | jget oauth_access_token)"
   if [ -n "$fulltok" ]; then
     tok="$fulltok"
+    full_exp="$(printf '%s' "$resp" | python3 -c 'import sys,json
+e=json.load(sys.stdin).get("oauth_expires_at")
+print(int(e) if isinstance(e,(int,float)) and not isinstance(e,bool) else "")' 2>/dev/null)"
     printf '%s' "$resp" | python3 -c 'import sys,json,datetime
 d=json.load(sys.stdin); expiry=d.get("oauth_expires_at")
 when=datetime.datetime.fromtimestamp(expiry/1000,datetime.timezone.utc).isoformat() if isinstance(expiry,(int,float)) else "unknown"
-print("aigate: full-login access token expires at " + when + "; after expiry, relaunch this session with --continue to fetch a fresh token.",file=sys.stderr)'
+print("aigate: full-login access token expires at " + when + ".",file=sys.stderr)
+print("aigate: renewed up to an hour earlier; if you see \"OAuth token revoked\", do not run /login: type /exit and aigate offers to resume on a fresh token.",file=sys.stderr)'
 
   elif [ "$code_mode_warned" = 0 ]; then
     echo "aigate: full Claude login unavailable; using setup token. Code Mode will not start." >&2
@@ -217,8 +222,23 @@ if [ "$is_print" != 1 ]; then
     "$CLAUDE_BIN" ${cont[@]+"${cont[@]}"} "$@"; rc=$?; first=0
     # On exit: cheap CACHED usage check first; only pay for a live re-poll when usage
     # is already near the cap, so a normal quit stays instant.
-    worst="$(curl -s -m5 -H "@$AUTHF" "$AIGATE_URL/api/accounts" 2>/dev/null \
-      | python3 -c 'import sys,json;d=json.load(sys.stdin);a=[x for x in d if x["account"]==sys.argv[1]];print(int(max(a[0].get("five_hour_pct") or 0,a[0].get("seven_day_pct") or 0)) if a else 0)' "$acct" 2>/dev/null)"
+    accts="$(curl -s -m5 -H "@$AUTHF" "$AIGATE_URL/api/accounts" 2>/dev/null)"
+    worst="$(printf '%s' "$accts" | python3 -c 'import sys,json;d=json.load(sys.stdin);a=[x for x in d if x["account"]==sys.argv[1]];print(int(max(a[0].get("five_hour_pct") or 0,a[0].get("seven_day_pct") or 0)) if a else 0)' "$acct" 2>/dev/null)"
+    if [ -n "$full_exp" ]; then
+      cur_exp="$(printf '%s' "$accts" | python3 -c 'import sys,json
+try:
+    a=[x for x in json.load(sys.stdin) if x["account"]==sys.argv[1]]
+    e=a[0].get("oauth_expires_at") if a else None
+    print(int(e) if isinstance(e,(int,float)) and not isinstance(e,bool) else "")
+except Exception:pass' "$acct" 2>/dev/null)"
+      if [ -n "$cur_exp" ] && [ "$cur_exp" != "$full_exp" ]; then
+        echo "aigate: $acct's login was renewed while this session ran, so its token no longer works." >&2
+        printf 'Resume this conversation on a fresh token? [Y/n] ' >&2
+        ans=""
+        read -r -t 120 ans < "${AIGATE_TTY:-/dev/tty}" 2>/dev/null || exit "$rc"
+        case "$ans" in ""|y|Y) echo >&2; continue;; *) exit "$rc";; esac
+      fi
+    fi
     maxed=""
     [ "${worst:-0}" -ge 85 ] 2>/dev/null && \
       maxed="$(curl -s -m15 -X POST -H "@$AUTHF" "$AIGATE_URL/api/accounts/$acct/refresh" 2>/dev/null | jget maxed)"
