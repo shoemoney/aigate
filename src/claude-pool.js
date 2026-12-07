@@ -41,8 +41,10 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
   )`);
   if (!db.prepare('PRAGMA table_info(claude_pool_usage)').all().some(column => column.name === 'generation'))
     db.exec('ALTER TABLE claude_pool_usage ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
-  const allAccounts = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct FROM accounts WHERE kind='claude' AND token_enc IS NOT NULL ORDER BY account");
-  const getAccount = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct FROM accounts WHERE account=? AND kind='claude' AND token_enc IS NOT NULL");
+  if (!db.prepare('PRAGMA table_info(accounts)').all().some(column => column.name === 'priority'))
+    db.exec('ALTER TABLE accounts ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
+  const allAccounts = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct,priority FROM accounts WHERE kind='claude' AND token_enc IS NOT NULL ORDER BY account");
+  const getAccount = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct,priority FROM accounts WHERE account=? AND kind='claude' AND token_enc IS NOT NULL");
   const getMeta = db.prepare('SELECT * FROM claude_pool_metadata WHERE account=?');
   const getUsage = db.prepare('SELECT * FROM claude_pool_usage WHERE account=?');
   const ensureUsage = db.prepare(`INSERT INTO claude_pool_usage(account,fingerprint) VALUES(?,?)
@@ -125,10 +127,11 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
     const exclude = options.excludeAccounts || [];
     const excluded = new Set(exclude instanceof Set ? exclude : exclude);
     const now = clock();
+    const reset = value => value != null && value > now ? value : Infinity;
     return rows().map(row => ({ row, item: describe(row, { ...options, excluded }) })).sort((a, b) => {
       if (a.item.eligible !== b.item.eligible) return a.item.eligible ? -1 : 1;
-      const reset = value => value != null && value > now ? value : Infinity;
-      return reset(a.row.usage?.seven_reset) - reset(b.row.usage?.seven_reset)
+      return (b.row.priority || 0) - (a.row.priority || 0)
+        || reset(a.row.usage?.seven_reset) - reset(b.row.usage?.seven_reset)
         || Math.max(a.item.five_hour.used_pct ?? 100, a.item.seven_day.used_pct ?? 100) - Math.max(b.item.five_hour.used_pct ?? 100, b.item.seven_day.used_pct ?? 100)
         || a.item.in_flight - b.item.in_flight
         || (a.row.meta.last_used_at || 0) - (b.row.meta.last_used_at || 0)
