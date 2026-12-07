@@ -26,6 +26,8 @@ const nowS = () => Math.floor(Date.now() / 1000);
 const setUsage = (account, pct) => db.prepare("UPDATE accounts SET five_hour_pct=?,seven_day_pct=?,usage_updated=datetime('now'),disabled=0,reauth_needed=0,parked_until=NULL WHERE account=?").run(pct, pct, account);
 const setReset = (account, epochS) => db.prepare('UPDATE accounts SET seven_day_reset=? WHERE account=?').run(epochS, account);
 const setPriority = (account, p) => db.prepare('UPDATE accounts SET priority=? WHERE account=?').run(p, account);
+const setCap = (account, cap) => db.prepare('UPDATE accounts SET cap_pct=? WHERE account=?').run(cap, account);
+const setParked = (account, mins = 10) => db.prepare("UPDATE accounts SET parked_until=datetime('now','+" + mins + " minutes') WHERE account=?").run(account);
 const resetSelectable = () => db.prepare("UPDATE accounts SET disabled=1 WHERE kind='claude'").run();
 const selected = async (qs = '') => { const r = await api('/api/select?host=t' + qs); return r.status === 200 ? (await r.json()).account : null; };
 const accountRow = async (account) => (await (await api('/api/accounts')).json()).find((a) => a.account === account);
@@ -70,6 +72,37 @@ test('negative priority is only selected when higher ones are over cap or exclud
   // bring it back and verify ?exclude= also funnels selection to the negative one
   setUsage('norm', 10);
   assert.equal(await selected('&exclude=norm'), 'neg');
+});
+
+test('an unpolled higher-priority account wins over a polled negative-priority one', async () => {
+  resetSelectable();
+  assert.equal((await api('/api/accounts', 'POST', { account: 'fresh', setup_token: 'sk-ant-oat01-fresh' })).status, 200);
+  assert.equal((await api('/api/accounts', 'POST', { account: 'neg', setup_token: 'sk-ant-oat01-neg' })).status, 200);
+  // fresh is unpolled: usage_updated NULL, default 0%, priority 0
+  setPriority('fresh', 0);
+  setUsage('neg', 10);
+  setPriority('neg', -10);
+  setReset('neg', nowS() + 1800);
+  assert.equal(await selected(), 'fresh');
+});
+
+test('a negative-priority account is selected only after higher-priority accounts are parked or over cap', async () => {
+  resetSelectable();
+  assert.equal((await api('/api/accounts', 'POST', { account: 'high', setup_token: 'sk-ant-oat01-high' })).status, 200);
+  assert.equal((await api('/api/accounts', 'POST', { account: 'low', setup_token: 'sk-ant-oat01-low' })).status, 200);
+  setUsage('high', 10);
+  setPriority('high', 0);
+  setUsage('low', 10);
+  setPriority('low', -10);
+  assert.equal(await selected(), 'high');
+  // park the higher-priority account -> negative one becomes the only eligible choice
+  setParked('high', 10);
+  assert.equal(await selected(), 'low');
+  // un-park it and bump it over its own per-account cap -> negative one wins again
+  db.prepare("UPDATE accounts SET parked_until=NULL WHERE account='high'").run();
+  setCap('high', 50);
+  setUsage('high', 55);
+  assert.equal(await selected(), 'low');
 });
 
 test('PATCH validates and persists priority, and upsert without priority keeps it', async () => {
