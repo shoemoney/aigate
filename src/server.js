@@ -290,6 +290,9 @@ for (const [col, ddl] of [['oauth_attempted_at', 'INTEGER NOT NULL DEFAULT 0'], 
 // (COALESCE(cap_pct, CUTOFF)); NULL = global behaviour.
 if (!db.prepare(`PRAGMA table_info(accounts)`).all().some((c) => c.name === 'cap_pct'))
   db.exec(`ALTER TABLE accounts ADD COLUMN cap_pct INTEGER`);
+// migration: per-account selection priority. Higher numbers are preferred after the unpolled sort.
+if (!db.prepare(`PRAGMA table_info(accounts)`).all().some((c) => c.name === 'priority'))
+  db.exec(`ALTER TABLE accounts ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`);
 // migration: board cards gained an optional target host (route a card to a specific worker box)
 if (!db.prepare(`PRAGMA table_info(board_cards)`).all().some((c) => c.name === 'host'))
   db.exec(`ALTER TABLE board_cards ADD COLUMN host TEXT DEFAULT ''`);
@@ -328,22 +331,24 @@ const q = {
   // reauth_needed=0 on re-add: the recovery flow (setup-token → re-POST the fresh token) must
   // clear the poller's 401-flag NOW, else the account stays unselectable up to a full poll cycle.
   // parked_until/disabled are deliberately untouched — parking is usage-driven, disabling is manual.
-  upsertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id,cap_pct) VALUES(?,?,?,?,?,?,?,?)
+  upsertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id,cap_pct,priority) VALUES(?,?,?,?,?,?,?,?,?)
     ON CONFLICT(account) DO UPDATE SET token_enc=excluded.token_enc, label=excluded.label, reauth_needed=0,
-      kind=excluded.kind, plan=excluded.plan, token_exp=excluded.token_exp, ext_id=excluded.ext_id, refresh_unknown=0, cap_pct=COALESCE(excluded.cap_pct, cap_pct)`),
+      kind=excluded.kind, plan=excluded.plan, token_exp=excluded.token_exp, ext_id=excluded.ext_id, refresh_unknown=0,
+      cap_pct=COALESCE(excluded.cap_pct, cap_pct), priority=COALESCE(excluded.priority, priority)`),
   // Setup intake can explicitly require a new name. The PRIMARY KEY arbitrates
   // this across processes; a preflight read alone would race another writer.
-  insertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id,cap_pct) VALUES(?,?,?,?,?,?,?,?)`),
+  insertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id,cap_pct,priority) VALUES(?,?,?,?,?,?,?,?,?)`),
   setCap: db.prepare(`UPDATE accounts SET cap_pct=? WHERE account=?`),
+  setPriority: db.prepare(`UPDATE accounts SET priority=? WHERE account=?`),
   // parked computed in the SAME clock domain as pickRanked — clients get a plain 0/1
   // instead of parsing a bare sqlite UTC string (no Z) in the right timezone.
-  listAccounts: db.prepare(`SELECT (oauth_enc IS NOT NULL) AS has_full_login,oauth_expires_at,oauth_reauth_needed,oauth_refresh_unknown,account,label,kind,plan,cap_pct,token_exp,ext_id,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,usage_updated,disabled,reauth_needed,refresh_unknown,parked_until,
+  listAccounts: db.prepare(`SELECT (oauth_enc IS NOT NULL) AS has_full_login,oauth_expires_at,oauth_reauth_needed,oauth_refresh_unknown,account,label,kind,plan,cap_pct,priority,token_exp,ext_id,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,usage_updated,disabled,reauth_needed,refresh_unknown,parked_until,
     (parked_until IS NOT NULL AND parked_until > datetime('now')) AS parked,
     CAST(strftime('%s','now') - strftime('%s', usage_updated) AS INTEGER) AS usage_age_s,
     (token_enc IS NOT NULL) AS has_token FROM accounts ORDER BY account`),
-  getToken: db.prepare(`SELECT token_enc,kind FROM accounts WHERE account=?`),
+  getToken: db.prepare(`SELECT token_enc,kind,priority FROM accounts WHERE account=?`),
   // full non-secret state + the ciphertext for ONE account (codex select/refresh/sync paths)
-  getAcct: db.prepare(`SELECT account,kind,cap_pct,token_enc,ext_id,plan,token_exp,reauth_needed,disabled,refresh_unknown,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset FROM accounts WHERE account=?`),
+  getAcct: db.prepare(`SELECT account,kind,cap_pct,priority,token_enc,ext_id,plan,token_exp,reauth_needed,disabled,refresh_unknown,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset FROM accounts WHERE account=?`),
   codexByExt: db.prepare(`SELECT account,token_enc FROM accounts WHERE kind='codex' AND ext_id=?`),
   codexKeep: db.prepare(`SELECT account,token_enc,token_exp,reauth_needed,disabled,refresh_unknown FROM accounts WHERE kind='codex' AND ext_id=?`),
   setRefreshUnknown: db.prepare(`UPDATE accounts SET refresh_unknown=? WHERE account=?`),
@@ -384,12 +389,12 @@ const q = {
   // access token has already expired is skipped (the poller's 401→refresh path revives it);
   // handing out a dead token would just make the client's codex fail. A refresh_unknown codex row
   // is skipped too: its stored refresh token may already be spent, so it must never reach a box.
-  pickRanked: db.prepare(`SELECT account,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,plan,token_exp FROM accounts
+  pickRanked: db.prepare(`SELECT account,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,plan,token_exp,priority FROM accounts
     WHERE kind=?1 AND disabled=0 AND reauth_needed=0 AND token_enc IS NOT NULL AND max(five_hour_pct,seven_day_pct) < COALESCE(cap_pct, ?2)
       AND (parked_until IS NULL OR parked_until <= datetime('now'))
       AND (?1 <> 'codex' OR token_exp IS NULL OR token_exp > CAST(strftime('%s','now') AS INTEGER))
       AND (?1 <> 'codex' OR refresh_unknown=0)
-    ORDER BY (usage_updated IS NULL) ASC,
+    ORDER BY (usage_updated IS NULL) ASC, priority DESC,
       (seven_day_reset IS NULL OR seven_day_reset <= CAST(strftime('%s','now') AS INTEGER)) ASC, seven_day_reset ASC,
       max(five_hour_pct,seven_day_pct) ASC, usage_updated ASC`),
   insReq: db.prepare(`INSERT INTO request_log(account,host,ip,cwd,model,prompt,tokens) VALUES(?,?,?,?,?,?,?)`),
@@ -503,6 +508,9 @@ function logAccess(account, host, ip, action, result) {
 // cap_pct: integer 1..100 or null (clear). undefined = not sent.
 const parseCap = (v) => v === undefined || v === null ? { value: null }
   : Number.isInteger(v) && v >= 1 && v <= 100 ? { value: v } : { error: 'cap_pct must be an integer 1..100, or null to clear' };
+// priority: integer -100..100, or null (reset to default 0). undefined = not sent.
+const parsePriority = (v) => v === undefined || v === null ? { value: null }
+  : Number.isInteger(v) && v >= -100 && v <= 100 ? { value: v } : { error: 'priority must be an integer -100..100, or null to reset' };
 const tally = (list, cutoff = CUTOFF, kind = 'claude') => {
   let parked = 0, reauth = 0, disabled = 0, over_cutoff = 0, refresh_unknown = 0;
   for (const a of list) {
@@ -1163,8 +1171,11 @@ const server = http.createServer(async (req, res) => {
         }
       };
       if (b.cap_pct === null) return json(res, 400, { error: 'use PATCH /api/accounts/:name to clear a cap' });
+      if (b.priority === null) return json(res, 400, { error: 'use PATCH /api/accounts/:name to clear a priority' });
       const cap = parseCap(b.cap_pct);
       if (cap.error) return json(res, 400, { error: cap.error });
+      const prio = parsePriority(b.priority);
+      if (prio.error) return json(res, 400, { error: prio.error });
       const kind = b.kind === undefined ? 'claude' : String(b.kind);
       if (kind !== 'claude' && kind !== 'codex') return json(res, 400, { error: "kind must be 'claude' or 'codex'" });
       if (kind === 'codex') {
@@ -1186,11 +1197,13 @@ const server = http.createServer(async (req, res) => {
         if (dup && dup.account !== b.account) return json(res, 409, { error: 'that ChatGPT account is already vaulted as ' + dup.account });
         if (prior && codexInflight.has(b.account)) return json(res, 409, { error: 'a refresh is in flight for ' + b.account + ' — retry in a moment' });
         if (prior && codexBusy.has(b.account)) return json(res, 409, { error: 'a prompt run holds ' + b.account + ' — retry in a moment' });
-        const written = durably(() => writeAccount(b.account, encrypt(JSON.stringify(n.auth)), b.label || n.email || '', 'codex', n.plan, n.exp, n.account_id, cap.value));
+        const priorityArg = prior && b.priority === undefined ? prior.priority : (prio.value ?? 0);
+        const written = durably(() => writeAccount(b.account, encrypt(JSON.stringify(n.auth)), b.label || n.email || '', 'codex', n.plan, n.exp, n.account_id, cap.value, priorityArg));
         if (written === null) return json(res, 409, { error: 'account ' + b.account + ' already exists' });
         ledgerNote(n.auth);
         logAccess(b.account, '', reqIp(req), prior ? 'account-overwrite' : 'account-add', b.label || n.email || '');
         if (b.cap_pct !== undefined) logAccess(b.account, '', reqIp(req), 'account-cap', `cap ${cap.value}%`);
+        if (b.priority !== undefined) logAccess(b.account, '', reqIp(req), 'account-priority', `priority ${prio.value}`);
         broadcast('accounts', q.listAccounts.all());
         return json(res, 200, { ok: true, account: b.account, kind: 'codex', email: n.email, plan: n.plan });
       }
@@ -1222,10 +1235,11 @@ const server = http.createServer(async (req, res) => {
       const priorRow = q.getToken.get(b.account);   // BEFORE upsert — overwrite vs add
       if (priorRow && priorRow.kind === 'codex') return json(res, 409, { error: 'account ' + b.account + ' already exists as a Codex account' });
       const existed = !!priorRow;
+      const priorityArg = existed && b.priority === undefined ? priorRow.priority : (prio.value ?? 0);
       const written = durably(() => {
         db.exec('BEGIN IMMEDIATE');
         try {
-          const result = writeAccount(b.account, encrypt(tok), b.label || '', 'claude', null, null, null, cap.value);
+          const result = writeAccount(b.account, encrypt(tok), b.label || '', 'claude', null, null, null, cap.value, priorityArg);
           if (result !== null && oauth) saveClaudeOauth(b.account, oauth.auth, false);
           db.exec('COMMIT');
           return result;
@@ -1234,6 +1248,7 @@ const server = http.createServer(async (req, res) => {
       if (written === null) return json(res, 409, { error: 'account ' + b.account + ' already exists' });
       logAccess(b.account, '', reqIp(req), existed ? 'account-overwrite' : 'account-add', b.label || '');
       if (b.cap_pct !== undefined) logAccess(b.account, '', reqIp(req), 'account-cap', `cap ${cap.value}%`);
+      if (b.priority !== undefined) logAccess(b.account, '', reqIp(req), 'account-priority', `priority ${prio.value}`);
       broadcast('accounts', q.listAccounts.all());
       return json(res, 200, tok.startsWith('sk-ant-') ? { ok: true }
         : { ok: true, warning: "doesn't look like a setup token (sk-ant-…)" });
@@ -1349,13 +1364,16 @@ const server = http.createServer(async (req, res) => {
       const capSent = b.cap_pct !== undefined;
       const cap = parseCap(b.cap_pct);
       if (cap.error) return json(res, 400, { error: cap.error });
+      const prioritySent = b.priority !== undefined;
+      const prio = parsePriority(b.priority);
+      if (prio.error) return json(res, 400, { error: prio.error });
       let oauth;
       if (b.oauth_json !== undefined) {
         if (row.kind !== 'claude') return json(res, 400, { error: 'oauth_json is for kind=claude accounts' });
         oauth = normalizeClaudeOauth(b.oauth_json);
         if (oauth.error) return json(res, 400, { error: oauth.error });
       }
-      if (b.account === undefined && b.label === undefined && !oauth && !capSent) return json(res, 400, { error: 'nothing to update' });
+      if (b.account === undefined && b.label === undefined && !oauth && !capSent && !prioritySent) return json(res, 400, { error: 'nothing to update' });
       const label = b.label === undefined ? row.label : String(b.label);
       // .changes guard like the sibling mutation routes: deleted between our read and the
       // UPDATE (TOCTOU) must 404, not return {ok:true} over a silent no-op.
@@ -1366,16 +1384,18 @@ const server = http.createServer(async (req, res) => {
           const result = newName === name ? q.updateAccount.run(newName, label, name)
             : claudePool.renameAccount(name, newName, { label });
           if (capSent && result.changes) q.setCap.run(cap.value, newName);
+          if (prioritySent && result.changes) q.setPriority.run(prio.value ?? 0, newName);
           db.exec('COMMIT');
           return result;
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       });
       if (updated.changes === 0) return json(res, 404, { error: 'unknown account ' + name });
-      if (newName !== name || label !== row.label || oauth || !capSent)
+      if (newName !== name || label !== row.label || oauth)
         logAccess(newName, '', reqIp(req), 'account-rename', name === newName ? 'label update' : name + ' → ' + newName);
       if (capSent) logAccess(newName, '', reqIp(req), 'account-cap', cap.value == null ? 'cap cleared' : `cap ${cap.value}%`);
+      if (prioritySent) logAccess(newName, '', reqIp(req), 'account-priority', prio.value == null ? 'priority cleared' : `priority ${prio.value}`);
       broadcast('accounts', q.listAccounts.all());
-      return json(res, 200, { ok: true, account: newName, label, ...(capSent ? { cap_pct: cap.value } : {}) });
+      return json(res, 200, { ok: true, account: newName, label, ...(capSent ? { cap_pct: cap.value } : {}), ...(prioritySent ? { priority: prio.value ?? 0 } : {}) });
     }
     if (p.startsWith('/api/accounts/') && p.endsWith('/disabled') && req.method === 'POST') {
       const name = decodeURIComponent(p.split('/')[3]); const b = await body(req);
