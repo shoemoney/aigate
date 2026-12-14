@@ -90,7 +90,7 @@ test('PATCH imports and heals full-login health without changing setup-token fla
 
 test('normal select is unchanged; full select adds only access token, expiry and scopes; dry never refreshes', async () => {
   const auth = login(); await add({ oauth_json: auth });
-  const normal = { account: 'one', setup_token: 'sk-ant-oat01-test-setup', five_hour_pct: 0, seven_day_pct: 0, five_hour_reset: null, seven_day_reset: null };
+  const normal = { account: 'one', setup_token: 'sk-ant-oat01-test-setup', five_hour_pct: 0, seven_day_pct: 0, five_hour_reset: null, seven_day_reset: null, model_scope_pct: null, model_scope_reset: null };
   assert.deepEqual(await (await select()).json(), normal);
   assert.deepEqual(await (await select('?full=1')).json(), { ...normal, oauth_access_token: auth.accessToken, oauth_expires_at: auth.expiresAt, oauth_scopes: scopes });
   db.exec("UPDATE accounts SET oauth_expires_at=1 WHERE account='one'");

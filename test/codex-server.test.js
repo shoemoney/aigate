@@ -192,7 +192,7 @@ test('kind isolation: plain select never returns codex, codex select never retur
 test('plain claude select keeps {account, setup_token} and only ADDS usage fields', async () => {
   await addClaude('cl-compat');
   const j = await (await select()).json();
-  assert.deepEqual(Object.keys(j).sort(), ['account', 'five_hour_pct', 'five_hour_reset', 'setup_token', 'seven_day_pct', 'seven_day_reset']);
+  assert.deepEqual(Object.keys(j).sort(), ['account', 'five_hour_pct', 'five_hour_reset', 'model_scope_pct', 'model_scope_reset', 'setup_token', 'seven_day_pct', 'seven_day_reset']);
   assert.equal(j.account, 'cl-compat');
 });
 

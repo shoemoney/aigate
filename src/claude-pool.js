@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createClaudeUsageProbe } from './claude-usage-probe.js';
-import { parseClaudeQuotaHeaders, classifyClaudeExhaustion } from './claude-quota.js';
-export { parseClaudeQuotaHeaders } from './claude-quota.js';
+import { parseClaudeQuotaHeaders, parseClaudeUsageScopes, classifyClaudeExhaustion } from './claude-quota.js';
+export { parseClaudeQuotaHeaders, parseClaudeUsageScopes } from './claude-quota.js';
 
 const WINDOWS = ['five_hour', 'seven_day'];
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -15,7 +15,8 @@ const epoch = value => {
 };
 const family = model => /(?:^|[-/])opus(?:[-/]|$)/i.test(model || '') ? 'opus'
   : /(?:^|[-/])sonnet(?:[-/]|$)/i.test(model || '') ? 'sonnet'
-    : /(?:^|[-/])haiku(?:[-/]|$)/i.test(model || '') ? 'haiku' : String(model || '').slice(0, 256);
+    : /(?:^|[-/])haiku(?:[-/]|$)/i.test(model || '') ? 'haiku'
+      : /(?:^|[-/])fable(?:[-/]|$)/i.test(model || '') ? 'fable' : String(model || '').slice(0, 256);
 const abortError = () => Object.assign(new Error('Claude pool request cancelled'), { name: 'AbortError', code: 'ABORT_ERR' });
 
 // The returned status is admin-safe; acquire alone returns an internal credential.
@@ -43,6 +44,9 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
     db.exec('ALTER TABLE claude_pool_usage ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
   if (!db.prepare('PRAGMA table_info(accounts)').all().some(column => column.name === 'priority'))
     db.exec('ALTER TABLE accounts ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
+  for (const [col, ddl] of [['model_scope_pct', 'REAL'], ['model_scope_reset', 'INTEGER']])
+    if (!db.prepare('PRAGMA table_info(accounts)').all().some(column => column.name === col))
+      db.exec(`ALTER TABLE accounts ADD COLUMN ${col} ${ddl}`);
   const allAccounts = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct,priority FROM accounts WHERE kind='claude' AND token_enc IS NOT NULL ORDER BY account");
   const getAccount = db.prepare("SELECT account,label,token_enc,kind,token_exp,disabled,reauth_needed,parked_until,cap_pct,priority FROM accounts WHERE account=? AND kind='claude' AND token_enc IS NOT NULL");
   const getMeta = db.prepare('SELECT * FROM claude_pool_metadata WHERE account=?');
@@ -173,8 +177,10 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
     const at = options.observedAt ?? clock();
     if (!Number.isFinite(at) || at > clock()) return { applied: false, reason: 'invalid_observation_time' };
     const parsed = parseClaudeQuotaHeaders(rawHeaders);
+    let scopeData = parseClaudeUsageScopes(rawHeaders);
     // A request admitted before a newer observation cannot restore availability.
     // It can still report exhaustion, which only reduces the available allowance.
+    if (superseded && scopeData && scopeData.used_pct < 100) scopeData = null;
     if (superseded) for (const window of WINDOWS) if (parsed[window].used_pct < 100) {
       parsed[window].used_pct = null; parsed[window].remaining_pct = null;
     }
@@ -198,11 +204,23 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
       }
       if (valid.length || authFailure) db.prepare('UPDATE claude_pool_usage SET revision=revision+1,source=?,last_error=?,last_capture_id=COALESCE(?,last_capture_id) WHERE account=?')
         .run(options.source || 'response', authFailure && row.account === account ? 'authentication_failed' : null, options.capture_id || null, row.account);
-      if (valid.length) {
+      if (valid.length || scopeData) {
         const updated = getUsage.get(row.account);
-        db.prepare('UPDATE accounts SET five_hour_pct=COALESCE(?,five_hour_pct),seven_day_pct=COALESCE(?,seven_day_pct),five_hour_reset=COALESCE(?,five_hour_reset),seven_day_reset=COALESCE(?,seven_day_reset),usage_updated=? WHERE account=?')
+        const scopeResetS = scopeData
+          ? (scopeData.reset_ms != null
+              ? Math.floor(scopeData.reset_ms / 1000)
+              : scopeData.used_pct >= 100
+                ? Math.floor((at + 7 * 24 * 60 * 60 * 1000) / 1000)
+                : null)
+          : null;
+        db.prepare(`UPDATE accounts SET five_hour_pct=COALESCE(?,five_hour_pct),seven_day_pct=COALESCE(?,seven_day_pct),
+          five_hour_reset=COALESCE(?,five_hour_reset),seven_day_reset=COALESCE(?,seven_day_reset),
+          model_scope_pct=COALESCE(?,model_scope_pct),model_scope_reset=COALESCE(?,model_scope_reset),usage_updated=? WHERE account=?`)
           .run(updated.five_used, updated.seven_used, updated.five_reset == null ? null : updated.five_reset / 1000,
-            updated.seven_reset == null ? null : updated.seven_reset / 1000, new Date(at).toISOString(), row.account);
+            updated.seven_reset == null ? null : updated.seven_reset / 1000,
+            scopeData ? scopeData.used_pct : null,
+            scopeResetS,
+            new Date(at).toISOString(), row.account);
       }
       // A successful inference is a current observation, unlike delayed cost analytics.
       // It can clear only global windows it proves positive, or the same model family.
@@ -217,9 +235,9 @@ export async function createClaudePool({ db, decrypt, clock = Date.now, pollMs =
     const exhaustion = options.source === 'probe' ? classifyClaudeExhaustion(httpStatus, rawHeaders, { now: clock(), model: options.model ?? null }) : null;
     const blocked = exhaustion ? markExhausted(account, { ...exhaustion, fingerprint: current.fingerprint,
       tokenEnvelope: current.token_enc, generation: current.usage.generation, observedAt: at, model: options.model }) : false;
-    return { applied: valid.length > 0 || authFailure || blocked, status: httpStatus, alive, account, exhaustion: blocked ? exhaustion : null,
-      five: parsed.five_hour.used_pct, seven: parsed.seven_day.used_pct,
-      note: valid.length || blocked ? null : 'no valid quota headers' };
+    return { applied: valid.length > 0 || authFailure || blocked || !!scopeData, status: httpStatus, alive, account, exhaustion: blocked ? exhaustion : null,
+      five: parsed.five_hour.used_pct, seven: parsed.seven_day.used_pct, model_scope_pct: scopeData?.used_pct ?? null,
+      note: valid.length || blocked || scopeData ? null : 'no valid quota headers' };
   }
   function observeHeaders(account, rawHeaders, options = {}) { return applyObservation(account, rawHeaders, { ...options, source: options.source || 'response' }); }
   function markExhausted(account, options = {}) {

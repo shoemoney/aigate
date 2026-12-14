@@ -273,6 +273,11 @@ if (!db.prepare(`PRAGMA table_info(accounts)`).all().some((c) => c.name === 'par
 for (const col of ['five_hour_reset', 'seven_day_reset'])
   if (!db.prepare(`PRAGMA table_info(accounts)`).all().some((c) => c.name === col))
     db.exec(`ALTER TABLE accounts ADD COLUMN ${col} INTEGER`);
+// migration: per-model weekly buckets (e.g. Claude Fable) reported via usage-scopes.
+// Nullable — only Claude subscription accounts that expose the header have it.
+for (const [col, ddl] of [['model_scope_pct', 'REAL'], ['model_scope_reset', 'INTEGER']])
+  if (!db.prepare(`PRAGMA table_info(accounts)`).all().some((c) => c.name === col))
+    db.exec(`ALTER TABLE accounts ADD COLUMN ${col} ${ddl}`);
 // migration: Codex (ChatGPT) accounts share the table. kind partitions selection (every
 // pickRanked caller names one); plan/token_exp/ext_id are non-secret facts for the dashboard
 // and for refresh scheduling (token_exp = access-token exp, epoch s; ext_id = codex account_id).
@@ -342,13 +347,13 @@ const q = {
   setPriority: db.prepare(`UPDATE accounts SET priority=? WHERE account=?`),
   // parked computed in the SAME clock domain as pickRanked — clients get a plain 0/1
   // instead of parsing a bare sqlite UTC string (no Z) in the right timezone.
-  listAccounts: db.prepare(`SELECT (oauth_enc IS NOT NULL) AS has_full_login,oauth_expires_at,oauth_reauth_needed,oauth_refresh_unknown,account,label,kind,plan,cap_pct,priority,token_exp,ext_id,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,usage_updated,disabled,reauth_needed,refresh_unknown,parked_until,
+  listAccounts: db.prepare(`SELECT (oauth_enc IS NOT NULL) AS has_full_login,oauth_expires_at,oauth_reauth_needed,oauth_refresh_unknown,account,label,kind,plan,cap_pct,priority,token_exp,ext_id,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,model_scope_pct,model_scope_reset,usage_updated,disabled,reauth_needed,refresh_unknown,parked_until,
     (parked_until IS NOT NULL AND parked_until > datetime('now')) AS parked,
     CAST(strftime('%s','now') - strftime('%s', usage_updated) AS INTEGER) AS usage_age_s,
     (token_enc IS NOT NULL) AS has_token FROM accounts ORDER BY account`),
   getToken: db.prepare(`SELECT token_enc,kind,priority FROM accounts WHERE account=?`),
   // full non-secret state + the ciphertext for ONE account (codex select/refresh/sync paths)
-  getAcct: db.prepare(`SELECT account,kind,cap_pct,priority,token_enc,ext_id,plan,token_exp,reauth_needed,disabled,refresh_unknown,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset FROM accounts WHERE account=?`),
+  getAcct: db.prepare(`SELECT account,kind,cap_pct,priority,token_enc,ext_id,plan,token_exp,reauth_needed,disabled,refresh_unknown,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,model_scope_pct,model_scope_reset FROM accounts WHERE account=?`),
   codexByExt: db.prepare(`SELECT account,token_enc FROM accounts WHERE kind='codex' AND ext_id=?`),
   codexKeep: db.prepare(`SELECT account,token_enc,token_exp,reauth_needed,disabled,refresh_unknown FROM accounts WHERE kind='codex' AND ext_id=?`),
   setRefreshUnknown: db.prepare(`UPDATE accounts SET refresh_unknown=? WHERE account=?`),
@@ -392,14 +397,15 @@ const q = {
   // access token has already expired is skipped (the poller's 401→refresh path revives it);
   // handing out a dead token would just make the client's codex fail. A refresh_unknown codex row
   // is skipped too: its stored refresh token may already be spent, so it must never reach a box.
-  pickRanked: db.prepare(`SELECT account,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,plan,token_exp,priority FROM accounts
-    WHERE kind=?1 AND disabled=0 AND reauth_needed=0 AND token_enc IS NOT NULL AND max(five_hour_pct,seven_day_pct) < COALESCE(cap_pct, ?2)
+  pickRanked: db.prepare(`SELECT account,five_hour_pct,seven_day_pct,five_hour_reset,seven_day_reset,model_scope_pct,model_scope_reset,plan,token_exp,priority FROM accounts
+    WHERE kind=?1 AND disabled=0 AND reauth_needed=0 AND token_enc IS NOT NULL
+      AND max(five_hour_pct,seven_day_pct, CASE WHEN model_scope_reset IS NULL OR model_scope_reset > CAST(strftime('%s','now') AS INTEGER) THEN COALESCE(model_scope_pct,0) ELSE 0 END) < COALESCE(cap_pct, ?2)
       AND (parked_until IS NULL OR parked_until <= datetime('now'))
       AND (?1 <> 'codex' OR token_exp IS NULL OR token_exp > CAST(strftime('%s','now') AS INTEGER))
       AND (?1 <> 'codex' OR refresh_unknown=0)
     ORDER BY priority DESC, (usage_updated IS NULL) ASC,
       (seven_day_reset IS NULL OR seven_day_reset <= CAST(strftime('%s','now') AS INTEGER)) ASC, seven_day_reset ASC,
-      max(five_hour_pct,seven_day_pct) ASC, usage_updated ASC`),
+      max(five_hour_pct,seven_day_pct, CASE WHEN model_scope_reset IS NULL OR model_scope_reset > CAST(strftime('%s','now') AS INTEGER) THEN COALESCE(model_scope_pct,0) ELSE 0 END) ASC, usage_updated ASC`),
   insReq: db.prepare(`INSERT INTO request_log(account,host,ip,cwd,model,prompt,tokens) VALUES(?,?,?,?,?,?,?)`),
   insAccess: db.prepare(`INSERT INTO access_log(account,host,ip,action,result) VALUES(?,?,?,?,?)`),
   recentReq: db.prepare(`SELECT id,ts,account,host,ip,cwd,model,substr(prompt,1,400) AS prompt,tokens
@@ -514,6 +520,13 @@ const parseCap = (v) => v === undefined || v === null ? { value: null }
 // priority: integer -100..100, or null (reset to default 0). undefined = not sent.
 const parsePriority = (v) => v === undefined || v === null ? { value: null }
   : Number.isInteger(v) && v >= -100 && v <= 100 ? { value: v } : { error: 'priority must be an integer -100..100, or null to reset' };
+// Worst active Claude window, including per-model weekly buckets that are still in
+// their reset period. Mirrors pickRanked's three-way max exactly.
+const claudeWorstUsage = (a, nowS = Math.floor(Date.now() / 1000)) => {
+  const modelScopeActive = a.model_scope_reset == null || a.model_scope_reset > nowS;
+  const modelScopePct = modelScopeActive ? (a.model_scope_pct || 0) : 0;
+  return Math.max(a.five_hour_pct || 0, a.seven_day_pct || 0, modelScopePct);
+};
 const tally = (list, cutoff = CUTOFF, kind = 'claude') => {
   let parked = 0, reauth = 0, disabled = 0, over_cutoff = 0, refresh_unknown = 0;
   for (const a of list) {
@@ -522,7 +535,7 @@ const tally = (list, cutoff = CUTOFF, kind = 'claude') => {
     if (kind === 'codex') refresh_unknown += a.refresh_unknown || 0;
     // mirrors pickRanked's WHERE exactly: the other gates first, then the usage test
     if (!a.disabled && !a.reauth_needed && a.has_token && !a.parked && !(kind === 'codex' && a.refresh_unknown)
-        && Math.max(a.five_hour_pct, a.seven_day_pct) >= (a.cap_pct ?? cutoff)) over_cutoff++;
+        && claudeWorstUsage(a) >= (a.cap_pct ?? cutoff)) over_cutoff++;
   }
   return { parked, reauth, disabled, over_cutoff, ...(kind === 'codex' ? { refresh_unknown } : {}) };
 };
@@ -1149,7 +1162,7 @@ const server = http.createServer(async (req, res) => {
           account: a.account, label: a.label, plan: a.plan,
           status: a.disabled ? 'disabled' : a.reauth_needed ? 'reauth_needed' : a.refresh_unknown ? 'refresh_unknown' : a.parked ? 'parked'
             : kind === 'codex' && a.token_exp != null && a.token_exp * 1000 <= now ? 'token_expired'
-            : Math.max(a.five_hour_pct || 0, a.seven_day_pct || 0) >= cutoff ? 'at_limit' : 'ok',
+            : claudeWorstUsage(a, Math.floor(now / 1000)) >= cutoff ? 'at_limit' : 'ok',
           cap_pct: a.cap_pct ?? null, cutoff,
           // Pro Codex plans have no short window (reset stays null) — hide it rather than show a fake 0%
           five_hour: win(a.five_hour_pct, a.five_hour_reset, kind === 'codex' && a.five_hour_reset == null),
@@ -1433,8 +1446,8 @@ const server = http.createServer(async (req, res) => {
       // would read as "healthy and empty" exactly when the client must keep-or-switch
       if (r.error) return json(res, 502, { account: name, error: r.error });
       broadcast('accounts', q.listAccounts.all());
-      const worst = Math.max(Number(r.five ?? 0), Number(r.seven ?? 0));
-      return json(res, 200, { account: name, five: r.five ?? null, seven: r.seven ?? null,
+      const worst = Math.max(Number(r.five ?? 0), Number(r.seven ?? 0), Number(r.model_scope_pct ?? 0));
+      return json(res, 200, { account: name, five: r.five ?? null, seven: r.seven ?? null, model_scope_pct: r.model_scope_pct ?? null,
         alive: r.alive !== false, maxed: worst >= (q.getAcct.get(name)?.cap_pct ?? CUTOFF) ? 1 : 0 });
     }
 
@@ -1452,7 +1465,7 @@ const server = http.createServer(async (req, res) => {
       const dry = url.searchParams.get('dry') === '1';
       const act = dry ? 'select-dry' : 'select';
       const excl = new Set((url.searchParams.get('exclude') || '').split(',').map((s) => s.trim()).filter(Boolean));
-      const usageOf = (r) => ({ five_hour_pct: r.five_hour_pct, seven_day_pct: r.seven_day_pct, five_hour_reset: r.five_hour_reset, seven_day_reset: r.seven_day_reset });
+      const usageOf = (r) => ({ five_hour_pct: r.five_hour_pct, seven_day_pct: r.seven_day_pct, five_hour_reset: r.five_hour_reset, seven_day_reset: r.seven_day_reset, model_scope_pct: r.model_scope_pct, model_scope_reset: r.model_scope_reset });
       const { picked, tok, auth } = await pickAccount(kind, { excl, dry, host, ip, act });
       if (!picked) return json(res, 503, noneAvailable(kind, { dry, host, ip, act }));
       if (kind === 'claude' && !dry) noteSelectable(1, { via: 'select' });   // a real handout means selection is up → clears the outage latch
