@@ -15,6 +15,9 @@ home="${AGY_HOME:-$HOME/.local/share/squad-seats/agy-home-jeremy68508}"
 bin="${AGY_BIN:-$HOME/.local/share/squad-seats/agy-candidate/agy}"
 hdr="$(mktemp)"; trap 'rm -f "$hdr"' EXIT; chmod 600 "$hdr"
 printf 'Authorization: Bearer %s\n' "$AIGATE_TOKEN" >"$hdr"
+# agy only reads its file-stored login when it thinks it is in an SSH session (no desktop keyring);
+# a systemd timer has neither, so say so explicitly.
+export SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 22}"
 out="$(HOME="$home" timeout 90 "$bin" usage)"
 payload="$(printf '%s\n' "$out" | python3 -c '
 import sys, os, json
