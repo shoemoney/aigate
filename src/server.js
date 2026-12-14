@@ -212,6 +212,7 @@ function openDb(path = DB_PATH) {
         );
         CREATE INDEX IF NOT EXISTS idx_board_status ON board_cards(status, position, id);
         CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS agy_usage (account TEXT PRIMARY KEY, label TEXT, plan TEXT, windows TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
         CREATE INDEX IF NOT EXISTS idx_req_host ON request_log(host);
         CREATE INDEX IF NOT EXISTS idx_req_ts ON request_log(ts);
         DROP INDEX IF EXISTS idx_req_acct;
@@ -344,6 +345,10 @@ const q = {
   // this across processes; a preflight read alone would race another writer.
   insertAccount: db.prepare(`INSERT INTO accounts(account,token_enc,label,kind,plan,token_exp,ext_id,cap_pct,priority) VALUES(?,?,?,?,?,?,?,?,?)`),
   setCap: db.prepare(`UPDATE accounts SET cap_pct=? WHERE account=?`),
+  // Google Antigravity quota: numbers pushed by a box that ran `agy usage` itself. aigate never holds the login.
+  upsertAgy: db.prepare(`INSERT INTO agy_usage(account,label,plan,windows,updated_at) VALUES(?,?,?,?,datetime('now')) ON CONFLICT(account) DO UPDATE SET label=excluded.label,plan=excluded.plan,windows=excluded.windows,updated_at=excluded.updated_at`),
+  listAgy: db.prepare(`SELECT account,label,plan,windows,updated_at,CAST(strftime('%s','now') AS INTEGER)-CAST(strftime('%s',updated_at) AS INTEGER) AS usage_age_s FROM agy_usage ORDER BY account`),
+  delAgy: db.prepare(`DELETE FROM agy_usage WHERE account=?`),
   setPriority: db.prepare(`UPDATE accounts SET priority=? WHERE account=?`),
   // parked computed in the SAME clock domain as pickRanked — clients get a plain 0/1
   // instead of parsing a bare sqlite UTC string (no Z) in the right timezone.
@@ -611,6 +616,31 @@ const body = (req) => new Promise((resolve) => {
   req.on('error', () => done({}));
 });
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(obj)); };
+
+// Antigravity rows -> API shape. `remaining_pct` is what `agy usage` prints; `pct` is used (100 - remaining), like the other providers.
+const agyRows = () => q.listAgy.all().map((r) => {
+  let windows = [];
+  try { windows = JSON.parse(r.windows); } catch { /* corrupt row shows as no windows */ }
+  return { account: r.account, label: r.label, plan: r.plan, usage_age_s: r.usage_age_s, updated_at: r.updated_at,
+    windows: windows.map((w) => ({ group: w.group, window: w.window, remaining_pct: w.remaining_pct, pct: Math.round((100 - w.remaining_pct) * 10) / 10, resets_at: w.resets_at || null })) };
+});
+function parseAgyBody(b) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return { error: 'JSON object required' };
+  const account = String(b.account || '');
+  if (!/^[A-Za-z0-9._@-]{1,64}$/.test(account)) return { error: 'account: 1-64 chars of letters, digits . _ @ -' };
+  if (!Array.isArray(b.windows) || !b.windows.length || b.windows.length > 16) return { error: 'windows: 1-16 entries required' };
+  const windows = [];
+  for (const w of b.windows) {
+    const group = String(w && w.group || '').slice(0, 80);
+    const win = w && w.window;
+    const rem = Number(w && w.remaining_pct);
+    if (!group || (win !== 'weekly' && win !== 'five_hour') || !Number.isFinite(rem) || rem < 0 || rem > 100) return { error: 'each window needs group, window (weekly|five_hour) and remaining_pct 0-100' };
+    let resets_at = null;
+    if (w.resets_at != null && w.resets_at !== '') { const t = Date.parse(w.resets_at); if (!Number.isFinite(t)) return { error: 'resets_at must be an ISO time' }; resets_at = new Date(t).toISOString(); }
+    windows.push({ group, window: win, remaining_pct: rem, resets_at });
+  }
+  return { account, label: b.label == null ? null : String(b.label).slice(0, 120), plan: b.plan == null ? null : String(b.plan).slice(0, 60), windows };
+}
 // Anthropic Messages-protocol error shape — a claude-binary or SDK client parses THIS,
 // not aigate's plain {error}. Same headers as json() so nothing downstream (caches, XSS
 // sniffing) treats a proxy error differently from any other aigate response.
@@ -1150,11 +1180,11 @@ const server = http.createServer(async (req, res) => {
     // --- human-readable usage per provider: GET /api/usage · /api/usage/claude · /api/usage/codex ---
     if ((p === '/api/usage' || p.startsWith('/api/usage/')) && req.method === 'GET') {
       const want = p === '/api/usage' ? null : p.slice('/api/usage/'.length);
-      if (want !== null && want !== 'claude' && want !== 'codex') return json(res, 404, { error: "unknown provider — use 'claude' or 'codex'" });
+      if (want !== null && want !== 'claude' && want !== 'codex' && want !== 'antigravity') return json(res, 404, { error: "unknown provider — use 'claude', 'codex' or 'antigravity'" });
       const now = Date.now();
       const win = (pct, reset, hidden) => hidden ? null
         : { pct, resets_in: resetsIn(reset, now), resets_at: reset == null ? null : new Date(reset * 1000).toISOString() };
-      const out = { claude: [], codex: [] };
+      const out = { claude: [], codex: [], antigravity: agyRows() };
       for (const a of q.listAccounts.all()) {
         const kind = a.kind === 'codex' ? 'codex' : 'claude';
         const cutoff = a.cap_pct ?? CUTOFF;
@@ -1172,6 +1202,19 @@ const server = http.createServer(async (req, res) => {
         });
       }
       return json(res, 200, want ? out[want] : out);
+    }
+    // --- Google Antigravity quota (pushed by the box that ran `agy usage`; aigate never calls Google) ---
+    if (p === '/api/antigravity/usage' && req.method === 'POST') {
+      const b = await body(req);
+      if (b && b.__oversized) { res.writeHead(413, { 'content-type': 'application/json', connection: 'close' }); return res.end(JSON.stringify({ error: 'body too large' })); }
+      const v = parseAgyBody(b);
+      if (v.error) return json(res, 400, { error: v.error });
+      q.upsertAgy.run(v.account, v.label, v.plan, JSON.stringify(v.windows));
+      return json(res, 200, { ok: true, account: v.account, windows: v.windows.length });
+    }
+    if (p.startsWith('/api/antigravity/usage/') && req.method === 'DELETE') {
+      const r = q.delAgy.run(decodeURIComponent(p.slice('/api/antigravity/usage/'.length)));
+      return json(res, r.changes ? 200 : 404, { ok: r.changes > 0 });
     }
     if (p === '/api/accounts' && req.method === 'POST') {
       const b = await body(req);
@@ -1564,7 +1607,7 @@ const server = http.createServer(async (req, res) => {
       const by_host_1h = q.statByHost1h.all().map((r) => ({
         ...r, rps: +(r.requests / 3600).toFixed(3), tps: +(r.tokens / 3600).toFixed(2),
       }));
-      return json(res, 200, { by_host: q.statByHost.all(), by_host_1h, accounts: q.listAccounts.all() });
+      return json(res, 200, { by_host: q.statByHost.all(), by_host_1h, accounts: q.listAccounts.all(), antigravity: agyRows() });
     }
 
     // Prometheus text exposition (bearer-gated; the fleet already scrapes Prometheus, so
