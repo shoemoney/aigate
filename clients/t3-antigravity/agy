@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# T3 Code "Antigravity" instance -> the real agy CLI (T3 requires this file to be named agy).
+# The Google login is used only by agy itself. If a box has no login yet, its files come from the
+# aigate vault (antigravity-jeremy68508) into T3's profile and into the plain CLI's folder.
+# agy refuses `acp --login` while a unified session exists, so answer that step with success.
+set -u
+for c in "${AGY_BIN:-}" /opt/homebrew/bin/agy "$HOME/.local/bin/agy" /usr/local/bin/agy; do
+  [ -n "$c" ] && [ -x "$c" ] && REAL="$c" && break
+done
+[ -n "${REAL:-}" ] || { echo "t3-antigravity: no agy binary found" >&2; exit 127; }
+F=antigravity-oauth-token-unified
+# T3 names a profile folder after sha256(instance id); this one is "antigravity".
+T3P="$HOME/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp"
+CLI="$HOME/.gemini/antigravity-cli"
+if [ ! -s "$T3P/$F" ] || [ ! -s "$CLI/$F" ]; then
+  ENV_FILE="${AIGATE_ENV_FILE:-$HOME/.claude/aigate/env}"
+  ( [ -r "$ENV_FILE" ] && { set -a; . "$ENV_FILE"; set +a; }
+    umask 077
+    curl -sf -m 15 -H "Authorization: Bearer ${AIGATE_TOKEN:-}" "${AIGATE_URL:-}/api/keys/antigravity-jeremy68508" |
+    python3 -I -c '
+import base64, io, json, os, sys, tarfile
+key = json.load(sys.stdin)["key"].removeprefix("b64:")
+tar = tarfile.open(fileobj=io.BytesIO(base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))))
+name = sys.argv[1]
+files = {os.path.basename(m.name): tar.extractfile(m).read() for m in tar if m.isfile()}
+for folder in sys.argv[2:]:
+    if os.path.exists(os.path.join(folder, name)) and os.path.getsize(os.path.join(folder, name)): continue
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for f in (name, name + "-session"):
+        tmp = os.path.join(folder, f + ".tmp%d" % os.getpid())
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out: out.write(files[f])
+        os.replace(tmp, os.path.join(folder, f))
+' "$F" "$T3P" "$CLI" ) || echo "t3-antigravity: could not fetch the login from aigate; run: agy login" >&2
+fi
+for a in "$@"; do
+  if [ "$a" = --login ]; then echo "Using the existing Antigravity sign-in." >&2; exit 0; fi
+done
+# The login is a file, so never look in the macOS keychain (T3 before 0.1.18 does not say so itself).
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
+exec "$REAL" "$@"

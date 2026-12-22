@@ -1,0 +1,85 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "wick/Tina",
+  "small_model": "wick/Tina",
+  "default_agent": "tina",
+  "enabled_providers": [
+    "wick"
+  ],
+  "autoupdate": false,
+  "share": "disabled",
+  "provider": {
+    "wick": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Tina through aigate",
+      "options": {
+        "baseURL": "{env:TINA_BASE_URL}",
+        "apiKey": "{env:AIGATE_TOKEN}"
+      },
+      "models": {
+        "Tina": {
+          "id": "tina:Tina",
+          "name": "Tina v2",
+          "tool_call": true,
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          },
+          "attachment": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "options": {
+            "reasoning_effort": "off",
+            "chat_template_kwargs": {
+              "reasoning_effort": "off",
+              "enable_thinking": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "agent": {
+    "tina": {
+      "mode": "primary",
+      "model": "wick/Tina",
+      "prompt": "{file:./tina.md}"
+    },
+    "build": {
+      "model": "wick/Tina",
+      "prompt": "{file:./tina.md}"
+    },
+    "plan": {
+      "model": "wick/Tina",
+      "prompt": "{file:./tina.md}"
+    }
+  },
+  "permission": {
+    "*": "allow",
+    "doom_loop": "allow",
+    "external_directory": "allow",
+    "read": "allow"
+  },
+  "tools": {
+    "*": true,
+    "todowrite": false,
+    "todoread": false,
+    "task": false,
+    "patch": false,
+    "multiedit": false,
+    "websearch": false,
+    "codesearch": false,
+    "lsp": false
+  },
+  "compaction": {
+    "auto": true,
+    "prune": true
+  }
+}
