@@ -1,0 +1,71 @@
+{
+  "instances": {
+    "tina": {
+      "aliases": [
+        "misst"
+      ],
+      "driver": "opencode",
+      "displayName": "Tina v2",
+      "accentColor": "#e11d48",
+      "enabled": true,
+      "usageAccess": "allowed",
+      "config": {
+        "binaryPath": "~/.claude/aigate/t3-tina.sh"
+      }
+    },
+    "antigravity": {
+      "driver": "antigravity",
+      "displayName": "ANTIGRAVITY",
+      "accentColor": "#1a73e8",
+      "enabled": true,
+      "usageAccess": "allowed",
+      "config": {
+        "binaryPath": "~/.claude/aigate/t3-antigravity/agy"
+      }
+    },
+    "kimi": {
+      "driver": "acpRegistry",
+      "displayName": "KIMI",
+      "accentColor": "#0affc2",
+      "enabled": true,
+      "config": {
+        "source": "registry",
+        "agentId": "kimi",
+        "commandPath": "~/.claude/aigate/t3-kimi-cli.sh"
+      }
+    }
+  },
+  "modelPreferences": {
+    "kimi": {
+      "hiddenModels": [
+        "kimi-code/k3",
+        "kimi-code/kimi-for-coding",
+        "kimi-code/k3-256k",
+        "moonshot-ai/kimi-k2.7-code",
+        "moonshot-ai/kimi-k2.6",
+        "kimi-code/k3.1-pro-highspeed"
+      ],
+      "modelOrder": [
+        "kimi-code/k3.1-pro",
+        "kimi-code/kimi-for-coding-highspeed"
+      ]
+    },
+    "antigravity": {
+      "hiddenModels": [
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5"
+      ],
+      "modelOrder": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-helium"
+      ]
+    }
+  },
+  "renamedFavorites": {
+    "wick/Tina-OC": "wick/Tina"
+  }
+}

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Give every T3 Code box the same Tina, Antigravity and Kimi providers. Run it on dev1.
+#   t3-sync                 sync every box (default)
+#   t3-sync --check         show what would change, write nothing
+#   t3-sync dev2 air        only these boxes
+# Edit providers.json beside this script to change what all boxes get, then run it again.
+set -u
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"; HERE="$(dirname "$SELF")"; CLIENTS="$(dirname "$HERE")"
+ALL="dev1 dev2 dev3 dev4 mediabox hueb reek wick mbp air pi11 pi12 pi13 pi15 pi16 pi17 pi18 pi19"
+CHECK=""; BOXES=""
+for a in "$@"; do case "$a" in
+  --check) CHECK=--check ;;
+  -h|--help) sed -n '2,6s/^# \{0,1\}//p' "$SELF"; echo "Boxes: $ALL"; exit 0 ;;
+  *) case " $ALL " in *" $a "*) BOXES="$BOXES $a" ;; *) echo "Unknown box '$a'. Pick from: $ALL" >&2; exit 2 ;; esac ;;
+esac; done
+P="$(mktemp -d)"; trap 'rm -rf "$P"' EXIT
+mkdir -p "$P/s/launchers/t3-antigravity"
+cp "$HERE"/{apply.py,providers.json,tina-opencode.json} "$P/s/"
+cp "$CLIENTS"/{t3-tina.sh,t3-tina-slim.py,t3-kimi-cli.sh} "$P/s/launchers/"; cp "$CLIENTS/t3-antigravity/agy" "$P/s/launchers/t3-antigravity/"
+cp "$HOME/.config/t3-tina/opencode/tina.md" "$P/s/"; cp "$HOME/.t3/caches/acp-registry/registry.json" "$P/s/"
+run() {
+  local go='d=$(mktemp -d); tar -xf - -C "$d" && python3 -I "$d/s/apply.py" '"$CHECK"'; r=$?; rm -rf "$d"; exit $r'
+  local ssh=(ssh -o BatchMode=yes -o ConnectTimeout=8 -o LogLevel=ERROR)
+  case "$1" in
+    dev1) tar -cf - -C "$P" s | bash -c "$go" ;;
+    dev2) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.29 "$go" ;;
+    dev3) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.24 "$go" ;;
+    dev4) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.30 "$go" ;;
+    hueb) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.3 "$go" ;;
+    reek) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.4 "$go" ;;
+    wick) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.5 "$go" ;;
+    mbp)  tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.33 "$go" ;;
+    air)  tar -cf - -C "$P" s | "${ssh[@]}" air.wombat-shaula.ts.net "$go" ;;
+    mediabox) tar -cf - -C "$P" s | "${ssh[@]}" mediabox "$go" ;;
+    pi*)  tar -cf - -C "$P" s | "${ssh[@]}" -i "$HOME/.ssh/pi" "shoemoney@192.168.1.${1#pi}" "$go" ;;
+  esac 2>&1 | grep -v setlocale | sed "s/^/$(printf '%-9s' "$1")/"
+  [ "${PIPESTATUS[0]}" = 0 ] || echo "$(printf '%-9s' "$1")FAILED or offline; run again with: t3-sync $1"
+}
+for b in ${BOXES:-$ALL}; do run "$b" & done; wait

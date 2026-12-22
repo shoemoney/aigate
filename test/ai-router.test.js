@@ -222,7 +222,8 @@ test('install.sh into a scratch root: ai, ai-desktop, wrappers, t3 symlinks; ret
 });
 
 // ── static hygiene ────────────────────────────────────────────────────────────
-const scripts = readdirSync(CLIENTS).filter((f) => !f.includes('.bak')).map((f) => join(CLIENTS, f));
+const scripts = readdirSync(CLIENTS, { recursive: true, withFileTypes: true })
+  .filter((e) => !e.isDirectory() && !e.name.includes('.bak') && !e.parentPath.includes('__pycache__')).map((e) => join(e.parentPath, e.name));
 
 test('clients/ has no CLIProxyAPI references', () => {
   const bad = [];
@@ -259,8 +260,8 @@ test('bash 3.2 hygiene: no associative arrays / mapfile in new scripts', () => {
 });
 
 test('bash 3.2: every "${arr[@]}" in clients/ is guarded (${a[@]+"${a[@]}"}) or provably non-empty', () => {
-  // arrays non-empty at their expansion site: AUTH (always -H @file), filtered (length-checked)
-  const allow = new Set(['AUTH', 'filtered']);
+  // arrays non-empty at their expansion site: AUTH (always -H @file), filtered (length-checked), ssh (literal)
+  const allow = new Set(['AUTH', 'filtered', 'ssh']);
   const bad = [];
   for (const f of scripts) {
     const src = readFileSync(f, 'utf8');
