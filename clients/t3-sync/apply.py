@@ -57,6 +57,10 @@ def main():
     cua = f"{HOME}/.local/bin/cua-driver-lite"
     if os.path.exists(cua):
         tina["mcp"] = {"cua-driver": {"type": "local", "command": [cua], "enabled": True}}
+    # The persona file reaches some boxes on its own. Use it where it exists; the work laptop has none on purpose.
+    if os.path.exists(f"{HOME}/.config/opencode/agents/Tina.md"):
+        for agent in tina["agent"].values():
+            agent["prompt"] = "{file:~/.config/opencode/agents/Tina.md}"
     put(f"{TINA}/opencode.json", (json.dumps(tina, indent=2) + "\n").encode())
     put(f"{TINA}/tina.md", open(f"{HERE}/tina.md", "rb").read())
     registry = f"{T3}/caches/acp-registry/registry.json"
