@@ -744,6 +744,8 @@ const OAI_UPSTREAMS = {
   fireworks:  { base: () => (process.env.AIGATE_OAI_UPSTREAM_FIREWORKS || 'https://api.fireworks.ai/inference/v1').replace(/\/+$/, '') },
   venice:     { base: () => (process.env.AIGATE_OAI_UPSTREAM_VENICE || 'https://api.venice.ai/api/v1').replace(/\/+$/, '') },
   perplexity: { base: () => (process.env.AIGATE_OAI_UPSTREAM_PERPLEXITY || 'https://api.perplexity.ai').replace(/\/+$/, '') },
+  // LAN model server (oMLX on wick), reached as tina:<model-id>. It takes any bearer.
+  tina:       { base: () => (process.env.AIGATE_OAI_UPSTREAM_TINA || 'http://192.168.1.5:8765/v1').replace(/\/+$/, '') },
 };
 // Model → {provider, model}. Colon prefix wins; a slash means the caller picked an
 // openrouter-style id outright, so it beats every bare-name rule (openai/gpt-5 stays

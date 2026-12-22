@@ -47,6 +47,9 @@ export const PROVIDERS = [
   { id: 'octoai',       name: 'OctoAI',               cat: 'inference', prefix: '',        base: 'https://text.octoai.run/v1',           docs: 'https://octo.ai/docs', oaiCompat: true },
   { id: 'featherless',  name: 'Featherless',          cat: 'inference', prefix: '',        base: 'https://api.featherless.ai/v1',        docs: 'https://featherless.ai', oaiCompat: true },
 
+  // --- self-hosted on the LAN ---
+  { id: 'tina',         name: 'Tina (oMLX on wick)',  cat: 'inference', prefix: '',        base: 'http://192.168.1.5:8765/v1',           docs: 'https://github.com/jundot/omlx', oaiCompat: true },
+
   // --- cloud platform model services ---
   { id: 'azure-openai', name: 'Azure OpenAI',         cat: 'cloud',   prefix: '',          base: '',                                     docs: 'https://learn.microsoft.com/azure/ai-services/openai' },
   { id: 'aws-bedrock',  name: 'AWS Bedrock',          cat: 'cloud',   prefix: '',          base: '',                                     docs: 'https://docs.aws.amazon.com/bedrock' },

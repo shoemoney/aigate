@@ -53,7 +53,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
   const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
-  for (const p of ['OPENAI', 'OPENROUTER', 'QWENCLOUD', 'GROQ', 'DEEPSEEK', 'XAI', 'TOGETHER', 'FIREWORKS', 'VENICE', 'PERPLEXITY'])
+  for (const p of ['OPENAI', 'OPENROUTER', 'QWENCLOUD', 'GROQ', 'DEEPSEEK', 'XAI', 'TOGETHER', 'FIREWORKS', 'VENICE', 'PERPLEXITY', 'TINA'])
     process.env['AIGATE_OAI_UPSTREAM_' + p] = upstreamBase;
 });
 after(() => {
@@ -97,6 +97,19 @@ test('x-api-key header authenticates exactly like Authorization: Bearer on this 
   });
   assert.equal(r.status, 200);
   assert.equal((await r.json()).object, 'chat.completion');
+});
+
+test('tina:<id> routes to the LAN model server, prefix stripped and oMLX extras intact', async () => {
+  await postKey('tina', 'lan-no-auth-oai-0001');
+  currentHandler = ok200;
+  const extras = { chat_template_kwargs: { enable_thinking: false }, reasoning_effort: 'off' };
+  const r = await fetch(base + '/v1/chat/completions', { method: 'POST', headers: H, body: chat('tina:Tina', extras) });
+  assert.equal(r.status, 200);
+  assert.ok(authedAs('lan-no-auth-oai-0001'));
+  assert.equal(hits.at(-1).path, '/chat/completions');
+  assert.equal(hits.at(-1).bodyJson.model, 'Tina');
+  assert.deepEqual(hits.at(-1).bodyJson.chat_template_kwargs, extras.chat_template_kwargs);
+  assert.equal(hits.at(-1).bodyJson.reasoning_effort, 'off');
 });
 
 test('unparseable body -> 400 OpenAI envelope', async () => {
