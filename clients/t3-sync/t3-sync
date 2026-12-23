@@ -6,7 +6,7 @@
 # Edit providers.json beside this script to change what all boxes get, then run it again.
 set -u
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"; HERE="$(dirname "$SELF")"; CLIENTS="$(dirname "$HERE")"
-ALL="dev1 dev2 dev3 dev4 mediabox hueb reek wick mbp air pi11 pi12 pi13 pi15 pi16 pi17 pi18 pi19"
+ALL="dev1 dev2 dev3 dev4 mediabox hueb reek wick m5studio mbp air pi11 pi12 pi13 pi15 pi16 pi17 pi18 pi19"
 CHECK=""; BOXES=""
 for a in "$@"; do case "$a" in
   --check) CHECK=--check ;;
@@ -29,6 +29,7 @@ run() {
     hueb) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.3 "$go" ;;
     reek) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.4 "$go" ;;
     wick) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.5 "$go" ;;
+    m5studio) tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.6 "$go" ;;
     mbp)  tar -cf - -C "$P" s | "${ssh[@]}" 192.168.1.33 "$go" ;;
     air)  tar -cf - -C "$P" s | "${ssh[@]}" air.wombat-shaula.ts.net "$go" ;;
     mediabox) tar -cf - -C "$P" s | "${ssh[@]}" mediabox "$go" ;;
