@@ -350,7 +350,7 @@ The installer writes the `aigate-*.sh` scripts, `hydrate.sh`, and `env` into `~/
 | `ai desktop codex` · `ai desktop claude` | relaunch a desktop app on the recommended account (below) |
 | `ai codex adopt` | POST this box's `~/.codex/auth.json` to `/api/codex/sync` (recovery and first import) |
 
-A `--model` flag selects the route and is stripped before the binary sees it. Headless `-p` on the Claude route auto-adds `--dangerously-skip-permissions` so it never hangs on the trust prompt.
+A `--model` flag selects the route and is stripped before the binary sees it. The Claude, Kimi and Muse routes add `--dangerously-skip-permissions` by default; opt out with `AI_SAFE=1` or an explicit `--permission-mode`.
 
 Claude-in-Chrome takes precedence over experimental Code Mode: interactive `ai`
 and `ai --chrome` set Code Mode to `0`, including when it was enabled in the caller's

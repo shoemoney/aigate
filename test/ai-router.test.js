@@ -50,11 +50,12 @@ test('route table: each entry point dispatches to the right wrapper with the rig
     [['--model', 'gpt', 'q'], 'codex', ['q']],
     [['-m', 'sol', 'q'], 'codex', ['q']],
     [['--model=gpt-5.5', 'q'], 'codex', ['-m', 'gpt-5.5', 'q']],
-    [['kimi', 'q'], 'kimi', ['q']],
-    [['--model', 'k3', 'q'], 'kimi', ['q']],
-    [['--model=kimi-for-coding', 'q'], 'kimi', ['q']],
-    [['muse', 'q'], 'muse', ['q']],
-    [['--model', 'muse-spark', 'q'], 'muse', ['q']],
+    [['kimi', 'q'], 'kimi', ['--dangerously-skip-permissions', 'q']],
+    [['--model', 'k3', 'q'], 'kimi', ['--dangerously-skip-permissions', 'q']],
+    [['--model=kimi-for-coding', 'q'], 'kimi', ['--dangerously-skip-permissions', 'q']],
+    [['kimi', '--permission-mode', 'plan', 'q'], 'kimi', ['--permission-mode', 'plan', 'q']],
+    [['muse', 'q'], 'muse', ['--dangerously-skip-permissions', 'q']],
+    [['--model', 'muse-spark', 'q'], 'muse', ['--dangerously-skip-permissions', 'q']],
   ];
   for (const [argv, who, expect] of table) {
     const before = sb.calls().length;

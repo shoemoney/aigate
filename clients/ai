@@ -243,7 +243,11 @@ case "$route" in
   codex) [ -x "$AG/aigate-codex.sh" ] && exec "$AG/aigate-codex.sh" ${rest[@]+"${rest[@]}"}
          p="$(aigate_codex_bin)" && [ -n "$p" ] && exec "$p" ${rest[@]+"${rest[@]}"}
          echo "ai: no codex wrapper or binary found" >&2; exit 127;;
-  kimi|muse) [ -x "$AG/aigate-$route.sh" ] && exec "$AG/aigate-$route.sh" ${rest[@]+"${rest[@]}"}
+  kimi|muse) # bypass by default, same rule and opt-outs as the claude route
+         bypass=(); [ -z "${AI_SAFE:-}" ] && bypass=(--dangerously-skip-permissions)
+         for a in ${rest[@]+"${rest[@]}"}; do case "$a" in --dangerously-skip-permissions|--permission-mode|--permission-mode=*) bypass=();; esac; done
+         rest=(${bypass[@]+"${bypass[@]}"} ${rest[@]+"${rest[@]}"})
+         [ -x "$AG/aigate-$route.sh" ] && exec "$AG/aigate-$route.sh" ${rest[@]+"${rest[@]}"}
          echo "ai: $AG/aigate-$route.sh missing — run aigate's clients/install.sh" >&2; exit 127;;
 esac
 
