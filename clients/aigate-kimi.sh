@@ -58,10 +58,10 @@ fi
 is_print=0 has_skip=0 has_effort=0
 for a in "$@"; do case "$a" in
   -p|--print) is_print=1;;
-  --dangerously-skip-permissions) has_skip=1;;
+  --dangerously-skip-permissions|--permission-mode|--permission-mode=*) has_skip=1;;
   --effort|--effort=*) has_effort=1;;
 esac; done
-skip=(); [ "$is_print" = 1 ] && [ "$has_skip" = 0 ] && skip=(--dangerously-skip-permissions)
+skip=(); [ "$is_print" = 1 ] && [ "$has_skip" = 0 ] && [ -z "${AI_SAFE:-}" ] && skip=(--dangerously-skip-permissions)
 # k3 only supports thinking effort "max" (Kimi's own support_efforts=["max"]) —
 # default to it unless the caller already passed --effort explicitly.
 effort=(); [ "$has_effort" = 0 ] && [ "$MODEL" = "k3" ] && effort=(--effort max)

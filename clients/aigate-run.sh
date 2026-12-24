@@ -147,12 +147,12 @@ warn_base_url(){
 is_print=0 has_skip=0
 for a in "$@"; do case "$a" in
   -p|--print) is_print=1;;
-  --dangerously-skip-permissions) has_skip=1;;
+  --dangerously-skip-permissions|--permission-mode|--permission-mode=*) has_skip=1;;
 esac; done
 # headless -p implies non-interactive: skip the trust/permission prompt that
 # otherwise HANGS (looks like "needs login"). Interactive keeps normal prompts.
 skip=()
-[ "$is_print" = 1 ] && [ "$has_skip" = 0 ] && skip=(--dangerously-skip-permissions)
+[ "$is_print" = 1 ] && [ "$has_skip" = 0 ] && [ -z "${AI_SAFE:-}" ] && skip=(--dangerously-skip-permissions)
 
 clear_shadow_login   # delete any stored login that would shadow aigate's picked account
 warn_base_url       # alert if settings*.json would redirect requests off-Anthropic

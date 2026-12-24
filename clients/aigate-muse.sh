@@ -60,10 +60,10 @@ fi
 is_print=0 has_skip=0 has_settings=0
 for a in "$@"; do case "$a" in
   -p|--print) is_print=1;;
-  --dangerously-skip-permissions) has_skip=1;;
+  --dangerously-skip-permissions|--permission-mode|--permission-mode=*) has_skip=1;;
   --settings|--settings=*) has_settings=1;;
 esac; done
-skip=(); [ "$is_print" = 1 ] && [ "$has_skip" = 0 ] && skip=(--dangerously-skip-permissions)
+skip=(); [ "$is_print" = 1 ] && [ "$has_skip" = 0 ] && [ -z "${AI_SAFE:-}" ] && skip=(--dangerously-skip-permissions)
 # Meta's gateway enforces the 64-char tool-name limit strictly (Anthropic's own
 # limit) — the aws-serverless plugin's 73-char tool names 400 every request, so
 # that ONE plugin is disabled for muse sessions. Caller-passed --settings wins.
