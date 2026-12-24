@@ -18,12 +18,12 @@
       },
       "models": {
         "Tina": {
-          "id": "tina:Tina",
-          "name": "Tina v2",
+          "id": "tina:Nano",
+          "name": "Tina (Nano 95B, low thinking)",
           "tool_call": true,
           "limit": {
-            "context": 65536,
-            "output": 8192
+            "context": 131072,
+            "output": 32768
           },
           "attachment": true,
           "modalities": {
@@ -36,10 +36,9 @@
             ]
           },
           "options": {
-            "reasoning_effort": "off",
+            "reasoning_effort": "low",
             "chat_template_kwargs": {
-              "reasoning_effort": "off",
-              "enable_thinking": false
+              "reasoning_effort": "low"
             }
           }
         }
